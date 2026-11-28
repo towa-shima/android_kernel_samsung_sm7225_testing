@@ -896,6 +896,25 @@ jobs:
           	if (!pte_present(pte))
           		return -EFAULT;		/* swapped, or not faulted in yet */
           
+          	/*
+          	 * The page has to be one the target itself could read.
+          	 *
+          	 * PTE bit 6 is AP[1]: set means EL0 has access, clear means the mapping
+          	 * is kernel-only - a PROT_NONE guard page, or a mapping deliberately
+          	 * made inaccessible.  The hardware would refuse the target's own read of
+          	 * it, and so must we.
+          	 *
+          	 * This is the difference from the scene drivers, and it is not one a
+          	 * hack survives.  They read through get_user_pages, which asks the same
+          	 * question and fails; we used to walk past the question and hand back
+          	 * the contents of a guard page.  A hack that walks pointers then reads a
+          	 * plausible value where theirs returns an error, builds an address from
+          	 * it, writes, and the game is gone.  That is exactly how XN's wall check
+          	 * died - on our driver only.
+          	 */
+          	if (!(pte_val(pte) & (1UL << 6)))
+          		return -EFAULT;
+          
           	pfn = pte_pfn(pte);
           	if (!pfn_valid(pfn))
           		return -EFAULT;
@@ -949,9 +968,14 @@ jobs:
           			return copy_to_user(ubuf, kva, n) ? -EFAULT : 0;
           	}
           
-          	/* Pin the page: correct copy-on-write for a write, and it faults a read in. */
+          	/*
+          	 * Pin the page.  For a write that means FOLL_FORCE|FOLL_WRITE, which is
+          	 * what breaks copy-on-write correctly.  A read deliberately does NOT
+          	 * pass FOLL_FORCE: the whole point of the check above is that we answer
+          	 * the way the target's own view of its memory does, error included.
+          	 */
           	if (get_user_pages_remote(t, mm, va, 1,
-          				  write ? (FOLL_FORCE | FOLL_WRITE) : FOLL_FORCE,
+          				  write ? (FOLL_FORCE | FOLL_WRITE) : 0,
           				  &pg, NULL, NULL) != 1) {
           		*hole = true;
           		return 0;
@@ -984,7 +1008,7 @@ jobs:
           }
           
           static long kdbg_rw(pid_t pid, unsigned long addr, void __user *ubuf,
-          		    unsigned long len, bool write)
+          		    unsigned long len, bool write, bool hole_ok)
           {
           	struct task_struct *t;
           	struct mm_struct *mm;
@@ -1028,7 +1052,14 @@ jobs:
           			break;
           
           		if (hole) {
-          			if (write) {
+          			/*
+          			 * hole_ok is false for anything a compiled hack talks
+          			 * to: its driver would not have answered at all, and
+          			 * handing it a successful read full of zeroes is what
+          			 * makes it act on a pointer that does not exist.
+          			 * Our own client keeps the forgiving behaviour.
+          			 */
+          			if (write || !hole_ok) {
           				ret = -EFAULT;
           				break;
           			}
@@ -1664,7 +1695,8 @@ jobs:
           		if (!cm.buffer || !cm.size)
           			return -EINVAL;
           
-          		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size, false);
+          		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size,
+          			    false, false);
           		kdbg_xfer_note(cm.size, r == (long)cm.size);
           		return r == (long)cm.size ? 0 : (r < 0 ? r : -EFAULT);
           	}
@@ -1685,7 +1717,8 @@ jobs:
           		if (!cm.buffer || !cm.size)
           			return -EINVAL;
           
-          		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size, true);
+          		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size,
+          			    true, false);
           		kdbg_xfer_note(cm.size, r == (long)cm.size);
           		return r == (long)cm.size ? 0 : (r < 0 ? r : -EFAULT);
           	}
@@ -2137,7 +2170,7 @@ jobs:
           			break;
           		}
           		r = kdbg_rw(h.pid, h.addr, (void __user *)&uc->data, h.size,
-          			    cmd == KDBG_NA_CMD_WRITE);
+          			    cmd == KDBG_NA_CMD_WRITE, false);
           		h.result = (r == (long)h.size) ? 0 : (r < 0 ? r : -EIO);
           		break;
           
@@ -2264,7 +2297,8 @@ jobs:
           			break;
           
           		r = kdbg_rw(pid, (unsigned long)ri[i].iov_base,
-          			    (void __user *)li[i].iov_base, len, vm_write != 0);
+          			    (void __user *)li[i].iov_base, len,
+          			    vm_write != 0, false);
           		kdbg_xfer_note(len, r == (long)len);
           
           		if (r < 0) {
@@ -2441,7 +2475,7 @@ jobs:
           		} else {
           			long r = kdbg_rw(e.pid, (unsigned long)e.addr,
           					 (void __user *)(unsigned long)e.buf,
-          					 e.len, write);
+          					 e.len, write, true);
           
           			e.result = r;
           			kdbg_xfer_note(e.len, r == (long)e.len);
@@ -2464,13 +2498,13 @@ jobs:
           		return KDBG_MAGIC;
           
           	case KDBG_OP_READ: {
-          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, false);
+          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, false, true);
           
           		kdbg_xfer_note(a4, r == (long)a4);
           		return r;
           	}
           	case KDBG_OP_WRITE: {
-          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, true);
+          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, true, true);
           
           		kdbg_xfer_note(a4, r == (long)a4);
           		return r;
