@@ -420,6 +420,7 @@ jobs:
           	unsigned int		cmd_arg[8][8];	/* first 32 bytes of the arg	*/
           	unsigned int		pcmds[8];	/* prctl options >= 1024 seen	*/
           	unsigned long long	pcmd_hits[8];
+          	unsigned int		pcmd_arg[8][8];	/* first 32 bytes of its argument */
           };
           
           /* a3 of KDBG_OP_HWBP_SET.  X = execute, i.e. call me at this address.
@@ -643,7 +644,8 @@ jobs:
           /* ---------------------------------------------------------------- prctl ---- */
           
           static kdbg_prctl_t kdbg_prctl_fn __read_mostly;
-          static void (*kdbg_prctl_note_fn)(int option) __read_mostly;
+          static void (*kdbg_prctl_note_fn)(int option, unsigned long a2,
+          				  unsigned long a3) __read_mostly;
           
           void kdbg_set_prctl(kdbg_prctl_t fn)
           {
@@ -658,7 +660,7 @@ jobs:
            * rest of this file: nothing but "call the registered handler", so the prctl
            * path costs a single predictable branch for every other caller.
            */
-          void kdbg_set_prctl_note(void (*fn)(int option))
+          void kdbg_set_prctl_note(void (*fn)(int, unsigned long, unsigned long))
           {
           	mutex_lock(&kdbg_mutex);
           	kdbg_prctl_note_fn = fn;
@@ -673,7 +675,7 @@ jobs:
           
           	/* watched first: a magic we do not own is still worth knowing about */
           	if (kdbg_prctl_note_fn)
-          		kdbg_prctl_note_fn(option);
+          		kdbg_prctl_note_fn(option, a2, a3);
           
           	if (option != KDBG_PRCTL_MAGIC)
           		return -EINVAL;
@@ -2269,7 +2271,7 @@ jobs:
           static atomic64_t	kdbg_pcmd_hits[KDBG_CMD_SLOTS];
           static atomic_t		kdbg_pcmd_next = ATOMIC_INIT(0);
           
-          static void kdbg_prctl_note(int option)
+          static void kdbg_prctl_note(int option, unsigned long a2, unsigned long a3)
           {
           	if (option < 1024 || option == KDBG_PRCTL_MAGIC)
           		return;			/* libc's own, or one we already answer */
@@ -2290,8 +2292,44 @@ jobs:
           		return;
           	}
           
-          	kdbg_count_seen(kdbg_pcmds, kdbg_pcmd_hits, &kdbg_pcmd_next,
-          			(unsigned int)option);
+          	{
+          		unsigned int hits_before;
+          		int i;
+          
+          		/* Find the option first, so the argument is only copied once -
+          		 * this runs on every prctl in the system. */
+          		hits_before = 0;
+          		for (i = 0; i < KDBG_CMD_SLOTS; i++) {
+          			if (kdbg_pcmds[i] == (unsigned int)option) {
+          				hits_before = 1;
+          				break;
+          			}
+          		}
+          
+          		kdbg_count_seen(kdbg_pcmds, kdbg_pcmd_hits, &kdbg_pcmd_next,
+          				(unsigned int)option);
+          
+          		if (!hits_before) {
+          			/* A new one: keep what it pointed at.  A prctl whose
+          			 * third argument is a struct is how half these kits
+          			 * carry their protocol. */
+          			for (i = 0; i < KDBG_CMD_SLOTS; i++) {
+          				if (kdbg_pcmds[i] == (unsigned int)option) {
+          					memset(kdbg_stat.pcmd_arg[i], 0,
+          					       sizeof(kdbg_stat.pcmd_arg[i]));
+          					if (a3)
+          						(void)copy_from_user(kdbg_stat.pcmd_arg[i],
+          								     (void __user *)a3,
+          								     sizeof(kdbg_stat.pcmd_arg[i]));
+          					else if (a2)
+          						(void)copy_from_user(kdbg_stat.pcmd_arg[i],
+          								     (void __user *)a2,
+          								     sizeof(kdbg_stat.pcmd_arg[i]));
+          					break;
+          				}
+          			}
+          		}
+          	}
           }
           
           static void kdbg_note(atomic64_t *ctr)
@@ -3503,7 +3541,8 @@ jobs:
            * observes only: no return value, no side effect, and libc's own options
            * (all small numbers) are filtered out before they reach it.
            */
-          void kdbg_set_prctl_note(void (*fn)(int option));
+          void kdbg_set_prctl_note(void (*fn)(int option, unsigned long a2,
+          				   unsigned long a3));
           
           /* ------------------------------------------------------------------------ */
           /*
@@ -4807,6 +4846,7 @@ jobs:
               unsigned int cmd_arg[8][8];
               unsigned int pcmds[8];
               unsigned long long pcmd_hits[8];
+              unsigned int pcmd_arg[8][8];
           };
           
           static bool print_usage_block(void)
@@ -4880,8 +4920,15 @@ jobs:
               if (any_pcmd) {
                   printf("--- prctl options above 1023 seen ---\n");
                   for (int i = 0; i < 8; i++)
-                      if (st.pcmd_hits[i])
+                      if (st.pcmd_hits[i]) {
                           printf("  0x%08x  x%llu\n", st.pcmds[i], st.pcmd_hits[i]);
+                          printf("      arg: %08x %08x %08x %08x\n",
+                                 st.pcmd_arg[i][0], st.pcmd_arg[i][1],
+                                 st.pcmd_arg[i][2], st.pcmd_arg[i][3]);
+                          printf("           %08x %08x %08x %08x\n",
+                                 st.pcmd_arg[i][4], st.pcmd_arg[i][5],
+                                 st.pcmd_arg[i][6], st.pcmd_arg[i][7]);
+                      }
               }
           
               printf("verdict            : ");
