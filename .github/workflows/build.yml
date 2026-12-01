@@ -724,6 +724,70 @@ jobs:
           }
           EXPORT_SYMBOL_GPL(kdbg_pvm_try);
           
+          /* ------------------------------------------------------------- hiding ---- */
+          
+          /*
+           * Hiding a process, the way the kits' drivers do it.
+           *
+           * The client asks for its own pid to be taken out of /proc enumeration; the
+           * filtering happens where the listing is built, in fs/proc/base.c, which calls
+           * kdbg_pid_hidden() for each entry.  Direct access to /proc/<pid> still works -
+           * this hides from a scan, which is what the game does, and leaves everything
+           * that would have to be broken to hide harder alone.
+           *
+           * Eight at a time is plenty: one hack, maybe a helper.  Cleared with compat off
+           * and at module unload, so nothing stays hidden after we are gone.
+           */
+          #define KDBG_HIDE_MAX	8
+          
+          static pid_t kdbg_hidden[KDBG_HIDE_MAX] __read_mostly;
+          
+          int kdbg_hide_pid(pid_t pid)
+          {
+          	int i, slot = -1;
+          
+          	if (pid <= 1)
+          		return -EINVAL;
+          
+          	for (i = 0; i < KDBG_HIDE_MAX; i++) {
+          		if (READ_ONCE(kdbg_hidden[i]) == pid)
+          			return 0;
+          		if (slot < 0 && READ_ONCE(kdbg_hidden[i]) == 0)
+          			slot = i;
+          	}
+          
+          	if (slot < 0)
+          		return -ENOSPC;
+          
+          	WRITE_ONCE(kdbg_hidden[slot], pid);
+          	return 0;
+          }
+          EXPORT_SYMBOL_GPL(kdbg_hide_pid);
+          
+          bool kdbg_pid_hidden(pid_t pid)
+          {
+          	int i;
+          
+          	if (pid <= 0)
+          		return false;
+          
+          	for (i = 0; i < KDBG_HIDE_MAX; i++)
+          		if (READ_ONCE(kdbg_hidden[i]) == pid)
+          			return true;
+          
+          	return false;
+          }
+          EXPORT_SYMBOL_GPL(kdbg_pid_hidden);
+          
+          void kdbg_hide_clear(void)
+          {
+          	int i;
+          
+          	for (i = 0; i < KDBG_HIDE_MAX; i++)
+          		WRITE_ONCE(kdbg_hidden[i], 0);
+          }
+          EXPORT_SYMBOL_GPL(kdbg_hide_clear);
+          
           /* ------------------------------------------------------------- the door --- */
           
           /* The client, and nothing else: one at a time is all this needs to be. */
@@ -2157,6 +2221,14 @@ jobs:
           #define KDBG_IOCTL_MODULE_BASE	0x803
           
           /*
+           * 0x804 is in dev.h and qx.h of the kits as HIDE_PROCESS: the client asks the
+           * driver to take its own process out of /proc enumeration, so a scan by the
+           * game does not see it.  The filtering itself happens in fs/proc/base.c, which
+           * is where a process listing is actually built.
+           */
+          #define KDBG_IOCTL_HIDE_PROCESS	0x804
+          
+          /*
            * A second family, same idea and the same structs, different opcode range and
            * different node names.  Answering it too costs one dispatch arm and makes the
            * "option 7 / Bing" entry in a hack's menu work.
@@ -2402,6 +2474,21 @@ jobs:
           		strlcpy(kdbg_stat.last_node, nm, sizeof(kdbg_stat.last_node));
           
           	switch (cmd) {
+          	case KDBG_IOCTL_HIDE_PROCESS:
+          		if (!kdbg_allowed()) {
+          			kdbg_note_denied();
+          			return -EPERM;
+          		}
+          		/* The caller itself, never someone else: hiding another
+          		 * process is not this driver's business. */
+          		{
+          			long r = kdbg_hide_pid(task_tgid_vnr(current));
+          
+          			if (r == 0)
+          				kdbg_note(NULL);
+          			return r;
+          		}
+          
           	case KDBG_IOCTL_INIT_KEY:
           	case KDBG_IOCTL_BING_KEY:
           		/* any key, any length, even none */
@@ -2844,6 +2931,8 @@ jobs:
           static void kdbg_compat_down(void)
           {
           	int i;
+          
+          	kdbg_hide_clear();	/* nothing stays hidden once compat is off */
           
           	if (kdbg_uevents) {
           		remove_proc_entry("uevents_records", NULL);
@@ -3517,6 +3606,15 @@ jobs:
           void kdbg_door_hint(pid_t pid, unsigned long addr);
           
           /*
+           * Hiding a process from /proc enumeration.  Set by the compat layer when a
+           * client sends 0x804 (dev.h and qx.h call it HIDE_PROCESS); asked by
+           * fs/proc/base.c for every entry it is about to list.
+           */
+          int  kdbg_hide_pid(pid_t pid);
+          bool kdbg_pid_hidden(pid_t pid);
+          void kdbg_hide_clear(void);
+          
+          /*
            * While a door request is being served, this is the client task - NULL the rest
            * of the time.  The handler runs in a kernel thread, which has no address space
            * of its own, so the module asks this before it decides how to copy: a kernel
@@ -3681,6 +3779,57 @@ jobs:
           grep -n 'kdbg_watch' "$F"
           echo "--- context ---"
           awk '/kdbg_watch_fault\(regs, addr, esr\);/{for(i=NR-12;i<=NR+2;i++) want[i]=1} {l[NR]=$0} END{for(i=1;i<=NR;i++) if(want[i]) print i": "l[i]}' "$F"
+      - name: Hide a process from /proc
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -e
+          F=fs/proc/base.c
+          test -f "$F" || { echo "no $F"; exit 1; }
+          
+          python3 - "$F" <<'PYHIDE'
+          import sys
+          
+          path = sys.argv[1]
+          src = open(path).read()
+          
+          if 'kdbg_pid_hidden' in src:
+              print('already patched')
+              raise SystemExit(0)
+          
+          if 'kdbg.h' not in src:
+              lines = src.split('\n')
+              last = max(i for i, l in enumerate(lines) if l.startswith('#include'))
+              lines.insert(last + 1, '#include <linux/kdbg.h>')
+              src = '\n'.join(lines)
+              print('added the include')
+          
+          lines = src.split('\n')
+          hit = None
+          for i, l in enumerate(lines):
+              if 'snprintf(name, sizeof(name), "%u", iter.tgid)' in l:
+                  hit = i
+                  break
+          
+          if hit is None:
+              sys.exit('proc_pid_readdir does not look as expected in %s' % path)
+          
+          indent = lines[hit][:len(lines[hit]) - len(lines[hit].lstrip())]
+          lines[hit:hit] = [
+              indent + '/*',
+              indent + ' * kdbg: a process that asked to be hidden is not listed.',
+              indent + ' * The entry is skipped before it is emitted, so a scan',
+              indent + ' * finds nothing; /proc/<pid> itself still opens.',
+              indent + ' */',
+              indent + 'if (kdbg_pid_hidden(iter.tgid))',
+              indent + '\tcontinue;',
+              '',
+          ]
+          open(path, 'w').write('\n'.join(lines))
+          print('added the filter')
+          PYHIDE
+          
+          echo "--- what the listing now does ---"
+          grep -n -B3 -A3 'kdbg_pid_hidden' "$F" || echo "(the filter is not there - check the patch above)"
       - name: Hide our symbols from /proc/kallsyms
         working-directory: ${{ github.workspace }}/kernel
         run: |
