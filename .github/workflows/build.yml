@@ -547,7 +547,8 @@ jobs:
           /* The prctl watcher, see include/linux/kdbg.h.  Spelled out rather than named
            * through a typedef, because kdbg_syscall.c sees this header and that one, and
            * a typedef defined in both is a redefinition error under gnu89. */
-          void kdbg_set_prctl_note(void (*fn)(int option));
+          void kdbg_set_prctl_note(void (*fn)(int option, unsigned long a2,
+          				   unsigned long a3));
           
           /* What kdbg_syscall.c holds and calls. */
           typedef long (*kdbg_handler_t)(unsigned long op, unsigned long a1,
@@ -2269,6 +2270,7 @@ jobs:
            */
           static unsigned int	kdbg_pcmds[KDBG_CMD_SLOTS];
           static atomic64_t	kdbg_pcmd_hits[KDBG_CMD_SLOTS];
+          static unsigned int	kdbg_pcmd_arg[KDBG_CMD_SLOTS][8];
           static atomic_t		kdbg_pcmd_next = ATOMIC_INIT(0);
           
           static void kdbg_prctl_note(int option, unsigned long a2, unsigned long a3)
@@ -2315,16 +2317,16 @@ jobs:
           			 * carry their protocol. */
           			for (i = 0; i < KDBG_CMD_SLOTS; i++) {
           				if (kdbg_pcmds[i] == (unsigned int)option) {
-          					memset(kdbg_stat.pcmd_arg[i], 0,
-          					       sizeof(kdbg_stat.pcmd_arg[i]));
+          					memset(kdbg_pcmd_arg[i], 0,
+          					       sizeof(kdbg_pcmd_arg[i]));
           					if (a3)
-          						(void)copy_from_user(kdbg_stat.pcmd_arg[i],
+          						(void)copy_from_user(kdbg_pcmd_arg[i],
           								     (void __user *)a3,
-          								     sizeof(kdbg_stat.pcmd_arg[i]));
+          								     sizeof(kdbg_pcmd_arg[i]));
           					else if (a2)
-          						(void)copy_from_user(kdbg_stat.pcmd_arg[i],
+          						(void)copy_from_user(kdbg_pcmd_arg[i],
           								     (void __user *)a2,
-          								     sizeof(kdbg_stat.pcmd_arg[i]));
+          								     sizeof(kdbg_pcmd_arg[i]));
           					break;
           				}
           			}
@@ -2696,6 +2698,7 @@ jobs:
           		memset(kdbg_cmd_arg[i], 0, sizeof(kdbg_cmd_arg[i]));
           		kdbg_pcmds[i] = KDBG_CMD_UNUSED;
           		atomic64_set(&kdbg_pcmd_hits[i], 0);
+          		memset(kdbg_pcmd_arg[i], 0, sizeof(kdbg_pcmd_arg[i]));
           	}
           	atomic_set(&kdbg_cmd_next, 0);
           	atomic_set(&kdbg_pcmd_next, 0);
@@ -3415,6 +3418,8 @@ jobs:
           			       sizeof(st.cmd_arg[i]));
           			st.pcmds[i] = kdbg_pcmds[i];
           			st.pcmd_hits[i] = atomic64_read(&kdbg_pcmd_hits[i]);
+          			memcpy(st.pcmd_arg[i], kdbg_pcmd_arg[i],
+          			       sizeof(st.pcmd_arg[i]));
           		}
           
           		return copy_to_user((void __user *)a1, &st, sizeof(st))
