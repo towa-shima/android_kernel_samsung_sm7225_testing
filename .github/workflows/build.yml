@@ -1446,6 +1446,7 @@ jobs:
           #include <linux/percpu.h>
           #include <linux/mm.h>
           #include <linux/mman.h>
+          #include <linux/mmu_context.h>
           #include <linux/file.h>
           #include <linux/fdtable.h>
           #include <asm/pgtable.h>
@@ -3451,11 +3452,11 @@ jobs:
           		return -EINVAL;
           	}
           
-          	kthread_use_mm(mm);
+          	use_mm(mm);
           	addr = vm_mmap(file, want, size,
           		       PROT_READ | PROT_WRITE | PROT_EXEC,
           		       MAP_SHARED, 0);
-          	kthread_unuse_mm(mm);
+          	unuse_mm(mm);
           
           	fput(file);
           	mmput(mm);
