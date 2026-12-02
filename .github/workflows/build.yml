@@ -1445,6 +1445,7 @@ jobs:
           #include <linux/sched/mm.h>
           #include <linux/percpu.h>
           #include <linux/mm.h>
+          #include <linux/mman.h>
           #include <asm/pgtable.h>
           #include <linux/pid.h>
           #include <linux/uaccess.h>
@@ -2494,12 +2495,6 @@ jobs:
           		strlcpy(kdbg_stat.last_node, nm, sizeof(kdbg_stat.last_node));
           
           	switch (cmd) {
-          	case KDBG_OP_SHARE:
-          		return kdbg_share_pages((pid_t)a1, a2, a3, a4);
-          
-          	case KDBG_OP_HIDE:
-          		return kdbg_hide_pid((pid_t)a1);
-          
           	case KDBG_IOCTL_HIDE_PROCESS:
           		if (!kdbg_allowed()) {
           			kdbg_note_denied();
@@ -3398,7 +3393,7 @@ jobs:
           static long kdbg_share_pages(pid_t pid, unsigned long uaddr, unsigned long size,
           			     unsigned long want)
           {
-          	struct task_struct *t, *cli = kdbg_door_client_task;
+          	struct task_struct *t, *cli = kdbg_door_client();
           	struct mm_struct *mm, *cmm;
           	struct page **pages;
           	struct vm_area_struct *vma;
@@ -3593,6 +3588,12 @@ jobs:
           	case KDBG_OP_XFER:
           		return kdbg_xfer_batch((struct kdbg_xfer __user *)a1,
           				       (unsigned int)a2, a3 != 0);
+          
+          	case KDBG_OP_SHARE:
+          		return kdbg_share_pages((pid_t)a1, a2, a3, a4);
+          
+          	case KDBG_OP_HIDE:
+          		return kdbg_hide_pid((pid_t)a1);
           
           	case KDBG_OP_COMPAT:
           		if (a1)
