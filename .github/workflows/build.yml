@@ -836,8 +836,14 @@ jobs:
           		return;
           
           	spin_lock_irqsave(&kdbg_door_lock, flags);
-          	WRITE_ONCE(kdbg_client_pid, pid);
-          	WRITE_ONCE(kdbg_client_addr, addr);
+          	if (READ_ONCE(kdbg_client_pid) != pid) {
+          		WRITE_ONCE(kdbg_client_pid, pid);
+          		WRITE_ONCE(kdbg_client_addr, 0);
+          	}
+          	/* the first page a client touches is its request page; later faults in
+          	 * the window are the trigger and must not move it */
+          	if (!READ_ONCE(kdbg_client_addr))
+          		WRITE_ONCE(kdbg_client_addr, addr);
           	WRITE_ONCE(kdbg_door_tries, 0);
           	spin_unlock_irqrestore(&kdbg_door_lock, flags);
           
@@ -967,6 +973,57 @@ jobs:
           
           	return KDBG_DOOR_SERVED;
           }
+          
+          /*
+           * Serve the pending request from the faulting thread.
+           *
+           * The client writes its request at the window's first page and then touches
+           * the second one, which it has just madvise()d away.  That touch faults here,
+           * in the client's own context: the answer is computed immediately, in
+           * microseconds, instead of waiting for the work item's next millisecond.  The
+           * work item stays as the fallback for a client that never touches it (towacli
+           * does not).
+           *
+           * Returns 0 always: the fault must go on and complete the client's write.
+           */
+          int kdbg_door_serve_inline(unsigned long addr)
+          {
+          	struct kdbg_door d;
+          	unsigned long req;
+          	kdbg_handler_t fn;
+          	long r;
+          
+          	if (!kdbg_door_range(addr))
+          		return 0;
+          	req = READ_ONCE(kdbg_client_addr);
+          	if ((addr & PAGE_MASK) == req)
+          		return 0;			/* that one is the request page */
+          	if (READ_ONCE(kdbg_client_pid) != task_tgid_vnr(current))
+          		return 0;
+          	if (READ_ONCE(kdbg_door_client_task) != current)
+          		return 0;
+          	if (!req)
+          		return 0;
+          
+          	if (copy_from_user(&d, (void __user *)req, sizeof(d)))
+          		return 0;
+          	if (d.magic != KDBG_DOOR_MAGIC || d.state != 1)
+          		return 0;
+          
+          	fn = READ_ONCE(kdbg_handler);
+          	if (!fn)
+          		return 0;
+          
+          	r = fn(d.op, d.a1, d.a2, d.a3, d.a4);
+          
+          	d.ret = r;
+          	__sync_synchronize();
+          	d.state = 2;
+          	__sync_synchronize();
+          	copy_to_user((void __user *)req, &d, sizeof(d));
+          	return 0;
+          }
+          EXPORT_SYMBOL_GPL(kdbg_door_serve_inline);
           
           static void kdbg_door_work_fn(struct work_struct *work)
           {
@@ -1291,8 +1348,10 @@ jobs:
           	 * happen whether or not any page watch is armed.  Two compares for
           	 * every fault in the system that is not ours.
           	 */
-          	if (kdbg_door_range(addr))
+          	if (kdbg_door_range(addr)) {
           		kdbg_door_hint(task_tgid_vnr(current), addr & PAGE_MASK);
+          		kdbg_door_serve_inline(addr);
+          	}
           
           	if (!static_branch_unlikely(&kdbg_watch_key))
           		return 0;
@@ -3703,6 +3762,9 @@ jobs:
            * Costs one perfectly-predicted branch while no watch is armed.
            */
           int kdbg_watch_fault(struct pt_regs *regs, unsigned long addr, unsigned int esr);
+          
+          /* the fault path, when the client pokes the door's trigger page */
+          int kdbg_door_serve_inline(unsigned long addr);
           
           /*
            * The door.
