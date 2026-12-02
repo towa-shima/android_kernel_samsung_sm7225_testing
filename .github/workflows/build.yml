@@ -1446,6 +1446,8 @@ jobs:
           #include <linux/percpu.h>
           #include <linux/mm.h>
           #include <linux/mman.h>
+          #include <linux/file.h>
+          #include <linux/fdtable.h>
           #include <asm/pgtable.h>
           #include <linux/pid.h>
           #include <linux/uaccess.h>
@@ -3381,35 +3383,29 @@ jobs:
           /* ------------------------------------------------------------------ dispatch */
           
           /*
-           * Map the client's pages into another process, shared.
+           * Map a file of the client's into another process.
            *
-           * The client hands us the address of its own mapping; we take references to
-           * those pages, create a VMA in the target, and insert the same pages into it.
-           * Both processes then read and write the same physical memory, so a payload
-           * or a result page needs no copying and no door traffic once it is up.
+           * The client creates a memfd, fills it (payload, or the position handoff
+           * page) and hands us its fd; we map that file into the target with vm_mmap,
+           * which does its own locking.  Both processes then see the same pages, and a
+           * memfd shows no path in the target's maps - which is the point.
            *
-           * The returned address is where the target sees it.
+           * a1 = pid, a2 = the client's fd, a3 = size, a4 = target address hint.
            */
-          static long kdbg_share_pages(pid_t pid, unsigned long uaddr, unsigned long size,
-          			     unsigned long want)
+          static long kdbg_share_file(pid_t pid, int fd, unsigned long size,
+          			    unsigned long want)
           {
           	struct task_struct *t, *cli = kdbg_door_client();
-          	struct mm_struct *mm, *cmm;
-          	struct page **pages;
-          	struct vm_area_struct *vma;
-          	unsigned long npages, i, addr, ret = 0;
-          	long r;
+          	struct mm_struct *mm;
+          	struct files_struct *files;
+          	struct file *file;
+          	unsigned long addr;
           
-          	if (!cli)
-          		return -ESRCH;
+          	if (!cli || fd < 0)
+          		return -EINVAL;
           	if (!size || size > (4UL << 20))
           		return -EINVAL;
-          
-          	uaddr &= PAGE_MASK;
           	size = PAGE_ALIGN(size);
-          	npages = size >> PAGE_SHIFT;
-          	if (!npages || npages > 1024)
-          		return -EINVAL;
           
           	t = kdbg_get_task(pid);
           	if (!t)
@@ -3419,67 +3415,30 @@ jobs:
           	if (!mm)
           		return -EINVAL;
           
-          	cmm = get_task_mm(cli);
-          	if (!cmm) {
+          	files = get_files_struct(cli);
+          	if (!files) {
           		mmput(mm);
           		return -EINVAL;
           	}
           
-          	pages = kcalloc(npages, sizeof(*pages), GFP_KERNEL);
-          	if (!pages) {
-          		mmput(cmm);
+          	rcu_read_lock();
+          	file = fcheck_files(files, fd);
+          	if (file)
+          		get_file(file);
+          	rcu_read_unlock();
+          	put_files_struct(files);
+          
+          	if (!file) {
           		mmput(mm);
-          		return -ENOMEM;
+          		return -EBADF;
           	}
           
-          	down_read(&cmm->mmap_sem);
-          	r = get_user_pages_remote(cli, cmm, uaddr, npages, FOLL_WRITE,
-          				  pages, NULL, NULL);
-          	up_read(&cmm->mmap_sem);
-          	mmput(cmm);
-          
-          	if (r <= 0) {
-          		kfree(pages);
-          		mmput(mm);
-          		return r ? r : -EFAULT;
-          	}
-          
-          	npages = (unsigned long)r;
-          
-          	addr = vm_mmap(mm, want, npages << PAGE_SHIFT,
+          	addr = vm_mmap(mm, want, size,
           		       PROT_READ | PROT_WRITE | PROT_EXEC,
-          		       MAP_SHARED | MAP_ANONYMOUS, 0, 0);
-          	if (IS_ERR_VALUE(addr)) {
-          		ret = addr;
-          		goto out;
-          	}
-          
-          	down_write(&mm->mmap_sem);
-          	vma = find_vma(mm, addr);
-          	if (!vma || vma->vm_start != addr) {
-          		up_write(&mm->mmap_sem);
-          		ret = (unsigned long)-EFAULT;
-          		goto out;
-          	}
-          
-          	for (i = 0; i < npages; i++) {
-          		r = vm_insert_page(vma, addr + (i << PAGE_SHIFT), pages[i]);
-          		if (r) {
-          			up_write(&mm->mmap_sem);
-          			ret = (unsigned long)r;
-          			goto out;
-          		}
-          	}
-          	up_write(&mm->mmap_sem);
-          
-          	ret = addr;
-          
-          out:
-          	for (i = 0; i < npages; i++)
-          		put_page(pages[i]);
-          	kfree(pages);
+          		       MAP_SHARED, file, 0);
+          	fput(file);
           	mmput(mm);
-          	return (long)ret;
+          	return (long)addr;
           }
           
           static long kdbg_dispatch(unsigned long op, unsigned long a1, unsigned long a2,
@@ -3590,7 +3549,7 @@ jobs:
           				       (unsigned int)a2, a3 != 0);
           
           	case KDBG_OP_SHARE:
-          		return kdbg_share_pages((pid_t)a1, a2, a3, a4);
+          		return kdbg_share_file((pid_t)a1, (int)a2, a3, a4);
           
           	case KDBG_OP_HIDE:
           		return kdbg_hide_pid((pid_t)a1);
