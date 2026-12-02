@@ -844,6 +844,14 @@ jobs:
           	 * the window are the trigger and must not move it */
           	if (!READ_ONCE(kdbg_client_addr))
           		WRITE_ONCE(kdbg_client_addr, addr);
+          
+          	/*
+          	 * Remember the task here, in the faulting thread: the inline server
+          	 * compares against it, and until now it was only filled in by the
+          	 * work item - which is the check that made every read fall back to the
+          	 * millisecond path.
+          	 */
+          	WRITE_ONCE(kdbg_door_client_task, current);
           	WRITE_ONCE(kdbg_door_tries, 0);
           	spin_unlock_irqrestore(&kdbg_door_lock, flags);
           
@@ -3515,6 +3523,12 @@ jobs:
           	addr = vm_mmap(file, want, size,
           		       PROT_READ | PROT_WRITE | PROT_EXEC,
           		       MAP_SHARED, 0);
+          
+          	/* an exec-prot mapping of a memfd is refused under some policies -
+          	 * the data handoff does not need it */
+          	if (IS_ERR_VALUE(addr) && (long)addr == -EACCES)
+          		addr = vm_mmap(file, want, size, PROT_READ | PROT_WRITE,
+          			       MAP_SHARED, 0);
           	unuse_mm(mm);
           
           	fput(file);
