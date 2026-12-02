@@ -3421,10 +3421,18 @@ jobs:
           		return -EINVAL;
           	}
           
+          	file = NULL;
           	rcu_read_lock();
-          	file = fcheck_files(files, fd);
-          	if (file)
-          		get_file(file);
+          	{
+          		struct fdtable *fdt = files_fdtable(files);
+          
+          		if (fd < fdt->max_fds)
+          			file = rcu_dereference_raw(fdt->fd[fd]);
+          		if (file)
+          			get_file(file);
+          		else
+          			file = NULL;
+          	}
           	rcu_read_unlock();
           	put_files_struct(files);
           
@@ -3433,9 +3441,22 @@ jobs:
           		return -EBADF;
           	}
           
-          	addr = vm_mmap(mm, want, size,
+          	/*
+          	 * vm_mmap maps into current->mm, and the door runs in a kworker whose
+          	 * mm is NULL - which is exactly what kthread_use_mm is for.
+          	 */
+          	if (current->mm) {
+          		fput(file);
+          		mmput(mm);
+          		return -EINVAL;
+          	}
+          
+          	kthread_use_mm(mm);
+          	addr = vm_mmap(file, want, size,
           		       PROT_READ | PROT_WRITE | PROT_EXEC,
-          		       MAP_SHARED, file, 0);
+          		       MAP_SHARED, 0);
+          	kthread_unuse_mm(mm);
+          
           	fput(file);
           	mmput(mm);
           	return (long)addr;
