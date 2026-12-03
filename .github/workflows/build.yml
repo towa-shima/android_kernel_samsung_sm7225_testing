@@ -352,7 +352,7 @@ jobs:
           	 * layer does for ioctl 0x804, reachable through the door because our own
           	 * client has no node to ask on.
           	 */
-          	KDBG_OP_HBP_VALS   = 19,/* a1=slot a2=val0 a3=val1 -> 0 (live targets) */
+          	KDBG_OP_HBP_VALS   = 19,/* a1=slot a2=val0 a3=val1 a4=val2 -> 0 (live targets) */
           
           	KDBG_OP_HIDE       = 17,
           
@@ -555,6 +555,32 @@ jobs:
           	unsigned long	nregs;
           	unsigned long	regs[KDBG_HBP_REGS];
           	unsigned long	vals[KDBG_HBP_REGS];
+          };
+          
+          /*
+           * What KDBG_ACT_HITINFO puts into the hit point and the ray: the enemy head
+           * (world) and the unit direction from the shooter to it.  vals[2] of the
+           * breakpoint points at one of these in the client, in resident memory.
+           */
+          struct kdbg_hitvec {
+          	float		pos[3];
+          	float		dir[3];
+          	unsigned int	group;	/* 0 = leave the game's own value	*/
+          	unsigned int	pad;
+          	unsigned long	cap;	/* optional &struct kdbg_hitcap in client*/
+          };
+          
+          /*
+           * What the hit looked like before the rewrite.  Filled on every breakpoint
+           * hit when cap is set, so one real shot tells us the GameObject, collider,
+           * point and group the game itself uses.
+           */
+          struct kdbg_hitcap {
+          	unsigned long	obj;
+          	unsigned long	col;
+          	float		loc[3];
+          	unsigned int	group;
+          	unsigned int	filled;
           };
           
           struct kdbg_watch_cfg {
@@ -2094,16 +2120,74 @@ jobs:
           		unsigned long hi = regs->regs[1];
           		u64 obj = (u64)h->vals[0];
           		u64 col = (u64)h->vals[1];
-          		u32 one = 1;
+          		u64 vecp = (u64)h->vals[2];
           		u8  zero = 0;
+          		u16 zero16 = 0;
           
-          		if (hi) {
+          		/*
+          		 * col == 0 is the client saying "no target in the FOV": leave
+          		 * the hit alone, so ordinary shots keep their own damage.
+          		 */
+          		if (hi && col) {
+          			struct kdbg_hitvec hv;
+          
           			pagefault_disable();
-          			__copy_to_user((void __user *)(hi + 0x18), &obj, sizeof(obj));
+          
+          			if (!vecp || __copy_from_user(&hv,
+          						      (void __user *)vecp,
+          						      sizeof(hv))) {
+          				memset(&hv, 0, sizeof(hv));
+          			} else {
+          				/* what the game itself had, before we touch it */
+          				if (hv.cap) {
+          					struct kdbg_hitcap hc;
+          
+          					hc.obj = 0;
+          					hc.col = 0;
+          					hc.group = 0;
+          					hc.filled = 1;
+          					__copy_from_user(&hc.obj,
+          						(void __user *)(hi + 0x18), 8);
+          					__copy_from_user(&hc.col,
+          						(void __user *)(hi + 0x20), 8);
+          					__copy_from_user(&hc.loc[0],
+          						(void __user *)(hi + 0x28), 12);
+          					__copy_from_user(&hc.group,
+          						(void __user *)(hi + 0x64), 4);
+          					__copy_to_user((void __user *)hv.cap,
+          						       &hc, sizeof(hc));
+          				}
+          
+          				/*
+          				 * The hit point and the ray: without a
+          				 * Location on the enemy the game keeps the wall
+          				 * it really hit and reads the shot as blocked,
+          				 * whatever the collider says.
+          				 */
+          				__copy_to_user((void __user *)(hi + 0x28),
+          					       &hv.pos[0], 12);
+          				__copy_to_user((void __user *)(hi + 0x34),
+          					       &hv.dir[0], 12);
+          				__copy_to_user((void __user *)(hi + 0x40),
+          					       &hv.dir[0], 12);
+          				if (hv.group)
+          					__copy_to_user((void __user *)(hi + 0x64),
+          						       &hv.group, 4);
+          			}
+          
+          			/*
+          			 * obj == 0 means the client found no GameObject for the
+          			 * target: leave whatever Object the game had rather than
+          			 * put a pointer of the wrong type there.
+          			 */
+          			if (obj)
+          				__copy_to_user((void __user *)(hi + 0x18),
+          					       &obj, sizeof(obj));
           			__copy_to_user((void __user *)(hi + 0x20), &col, sizeof(col));
-          			__copy_to_user((void __user *)(hi + 0x64), &one, sizeof(one));
           			__copy_to_user((void __user *)(hi + 0x70), &zero, sizeof(zero));
           			__copy_to_user((void __user *)(hi + 0x71), &zero, sizeof(zero));
+          			__copy_to_user((void __user *)(hi + 0x80), &zero16,
+          				       sizeof(zero16));
           			pagefault_enable();
           		}
           
@@ -2156,7 +2240,8 @@ jobs:
           }
           
           /* live targets for KDBG_ACT_HITINFO, without re-arming */
-          static long kdbg_hbp_vals(int slot, unsigned long v0, unsigned long v1)
+          static long kdbg_hbp_vals(int slot, unsigned long v0, unsigned long v1,
+          			  unsigned long v2)
           {
           	if (slot < 0 || slot >= KDBG_HBP_SLOTS)
           		return -EINVAL;
@@ -2165,6 +2250,7 @@ jobs:
           
           	kdbg_hbp[slot].vals[0] = v0;
           	kdbg_hbp[slot].vals[1] = v1;
+          	kdbg_hbp[slot].vals[2] = v2;
           	return 0;
           }
           
@@ -3693,7 +3779,7 @@ jobs:
           				       (unsigned int)a2, a3 != 0);
           
           	case KDBG_OP_HBP_VALS:
-          		return kdbg_hbp_vals((int)a1, a2, a3);
+          		return kdbg_hbp_vals((int)a1, a2, a3, a4);
           
           	case KDBG_OP_SHARE:
           		return kdbg_share_file((pid_t)a1, (int)a2, a3, a4);
