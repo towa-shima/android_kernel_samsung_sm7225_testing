@@ -352,6 +352,8 @@ jobs:
           	 * layer does for ioctl 0x804, reachable through the door because our own
           	 * client has no node to ask on.
           	 */
+          	KDBG_OP_HBP_VALS   = 19,/* a1=slot a2=val0 a3=val1 -> 0 (live targets) */
+          
           	KDBG_OP_HIDE       = 17,
           
           	/*
@@ -499,6 +501,18 @@ jobs:
            * forever.
            */
           #define KDBG_ACT_GP	6	/* for i<nregs: regs[regs[i]] = vals[i]    */
+          
+          /*
+           * KDBG_ACT_HITINFO (8): forge the hit at a function that takes the hit-info
+           * pointer in x1.  Used at `mov x20, x1` inside Weapon::OnCalcDamage, where
+           * skipping the instruction is safe because this action performs its effect
+           * (x20 = x1) itself.
+           *
+           * Writes: [x1+0x18] = vals[0] (GameObject), [x1+0x20] = vals[1] (Collider),
+           * [x1+0x64] = 1 (hit group = head), [x1+0x70] = 0 (ignore), [x1+0x71] = 0
+           * (view blocked).  Nothing in the game's code is modified.
+           */
+          #define KDBG_ACT_HITINFO 8
           #define KDBG_ACT_FP	7	/* for i<nregs: vregs[regs[i]] = vals[i]   */
           
           /* KDBG_OP_WATCH_ARM modes. */
@@ -2076,6 +2090,28 @@ jobs:
           			regs->regs[h->reg] = h->value;
           		regs->pc += 4;
           		break;
+          	case KDBG_ACT_HITINFO: {
+          		unsigned long hi = regs->regs[1];
+          		u64 obj = (u64)h->vals[0];
+          		u64 col = (u64)h->vals[1];
+          		u32 one = 1;
+          		u8  zero = 0;
+          
+          		if (hi) {
+          			pagefault_disable();
+          			__copy_to_user((void __user *)(hi + 0x18), &obj, sizeof(obj));
+          			__copy_to_user((void __user *)(hi + 0x20), &col, sizeof(col));
+          			__copy_to_user((void __user *)(hi + 0x64), &one, sizeof(one));
+          			__copy_to_user((void __user *)(hi + 0x70), &zero, sizeof(zero));
+          			__copy_to_user((void __user *)(hi + 0x71), &zero, sizeof(zero));
+          			pagefault_enable();
+          		}
+          
+          		/* the instruction we sit on is `mov x20, x1`; do it here */
+          		regs->regs[20] = hi;
+          		regs->pc += 4;
+          		break;
+          	}
           	case KDBG_ACT_GP: {
           		unsigned long i;
           
@@ -2117,6 +2153,19 @@ jobs:
           		break;
           	}
           	}
+          }
+          
+          /* live targets for KDBG_ACT_HITINFO, without re-arming */
+          static long kdbg_hbp_vals(int slot, unsigned long v0, unsigned long v1)
+          {
+          	if (slot < 0 || slot >= KDBG_HBP_SLOTS)
+          		return -EINVAL;
+          	if (!kdbg_hbp[slot].bp && !kdbg_hbp[slot].wbp)
+          		return -ENOENT;
+          
+          	kdbg_hbp[slot].vals[0] = v0;
+          	kdbg_hbp[slot].vals[1] = v1;
+          	return 0;
           }
           
           static long kdbg_hbp_set(const struct kdbg_hbp_cfg *cfg)
@@ -3642,6 +3691,9 @@ jobs:
           	case KDBG_OP_XFER:
           		return kdbg_xfer_batch((struct kdbg_xfer __user *)a1,
           				       (unsigned int)a2, a3 != 0);
+          
+          	case KDBG_OP_HBP_VALS:
+          		return kdbg_hbp_vals((int)a1, a2, a3);
           
           	case KDBG_OP_SHARE:
           		return kdbg_share_file((pid_t)a1, (int)a2, a3, a4);
