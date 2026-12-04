@@ -591,6 +591,13 @@ jobs:
           	unsigned int	filled;
           };
           
+          /* What the RT-compatible door calls: a chunked read/write of another
+           * process, and a module's base by basename (both implemented in kdbg.c). */
+          long kdbg_target_rw(pid_t pid, unsigned long long addr, unsigned long long buf,
+          		    unsigned long long len, int write);
+          long kdbg_target_base(pid_t pid, const char __user *uname,
+          		      unsigned long long *out);
+          
           struct kdbg_watch_cfg {
           	int		pid;
           	unsigned long	addr;
@@ -1573,6 +1580,9 @@ jobs:
           #include <linux/dcache.h>
           #include <linux/module.h>
           #include <linux/miscdevice.h>
+          #include <linux/cdev.h>
+          #include <linux/device.h>
+          #include <linux/random.h>
           #include <linux/proc_fs.h>
           #include <linux/string.h>
           #include <linux/perf_event.h>
@@ -3439,6 +3449,81 @@ jobs:
            * The names are appended to a separate buffer, deduplicated against the
            * previous entry, so a module with eight segments costs one name.
            */
+          /*
+           * The two things the RT-compatible front door needs, and nothing else: a
+           * chunked read/write of another process, and a module's base by basename.
+           * Both live here because this is where the mm walk already is.
+           */
+          long kdbg_target_rw(pid_t pid, unsigned long long addr, unsigned long long buf,
+          		    unsigned long long len, int write)
+          {
+          	unsigned long done = 0;
+          
+          	if (!len)
+          		return -EINVAL;
+          
+          	while (done < len) {
+          		unsigned long n = len - done;
+          
+          		if (n > KDBG_MAX_XFER)
+          			n = KDBG_MAX_XFER;
+          
+          		if (kdbg_rw(pid, (unsigned long)(addr + done),
+          			    (void __user *)(unsigned long)(buf + done),
+          			    n, write != 0, true))
+          			return -EIO;
+          		done += n;
+          	}
+          	return 0;
+          }
+          EXPORT_SYMBOL_GPL(kdbg_target_rw);
+          
+          long kdbg_target_base(pid_t pid, const char __user *uname,
+          		      unsigned long long *out)
+          {
+          	char want[128];
+          	struct task_struct *t;
+          	struct mm_struct *mm;
+          	struct vm_area_struct *vma;
+          	unsigned long long best = 0;
+          
+          	*out = 0;
+          	if (copy_from_user(want, uname, sizeof(want) - 1))
+          		return -EFAULT;
+          	want[sizeof(want) - 1] = '\0';
+          
+          	t = kdbg_get_task(pid);
+          	if (!t)
+          		return -ESRCH;
+          	mm = get_task_mm(t);
+          	put_task_struct(t);
+          	if (!mm)
+          		return -EINVAL;
+          
+          	mmap_read_lock(mm);
+          	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+          		const struct qstr *q;
+          
+          		if (!vma->vm_file)
+          			continue;
+          
+          		rcu_read_lock();
+          		q = &vma->vm_file->f_path.dentry->d_name;
+          		if (q->len && q->len < 128 &&
+          		    !strncmp((const char *)q->name, want, q->len) &&
+          		    want[q->len] == '\0')
+          			if (!best || vma->vm_start < best)
+          				best = vma->vm_start;
+          		rcu_read_unlock();
+          	}
+          	mmap_read_unlock(mm);
+          	mmput(mm);
+          
+          	*out = best;
+          	return 0;
+          }
+          EXPORT_SYMBOL_GPL(kdbg_target_base);
+          
           static long kdbg_maps(pid_t pid, struct kdbg_maps_req __user *ureq)
           {
           	struct kdbg_maps_req req;
@@ -3861,6 +3946,174 @@ jobs:
           	}
           }
           
+          
+          /* --------------------------------------------------------------------- rtdev */
+          /*
+           * The RT-compatible door.
+           *
+           * A family of closed-source mods talks to a kernel module the scene knows as
+           * "RTkernel" / "sudbwiq2": a character device whose name is six letters drawn
+           * from "BYNACDEFG" (found by scanning /proc/devices and /proc/misc) and five
+           * ioctls that read and write another process's memory.  This is not that
+           * module - it presents the same surface, so a mod that knows how to talk to
+           * it finds a driver that answers.
+           *
+           *   0x801 read   cshell      0x802 write  cshell     0x803 base-by-basename
+           *   0x259 read   rt          0x25a write  rt
+           *   request 32 bytes: u32 pid, u32 pad, u64 addr, u64 buf, u64 size
+           *   base    24 bytes: u32 pid, u32 pad, u64 name, u64 out (base back in qword 0)
+           */
+          #define RT_CMD_READ_CSHELL	0x801UL
+          #define RT_CMD_WRITE_CSHELL	0x802UL
+          #define RT_CMD_BASE_CSHELL	0x803UL
+          #define RT_CMD_READ_RT		0x259UL
+          #define RT_CMD_WRITE_RT		0x25aUL
+          
+          struct rt_req {
+          	u32	pid;
+          	u32	pad;
+          	u64	addr;
+          	u64	buf;
+          	u64	size;
+          };
+          
+          struct rt_res {
+          	u32	pid;
+          	u32	pad;
+          	u64	name;
+          	u64	out;
+          };
+          
+          static long rt_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+          {
+          	struct rt_req r;
+          	long ret;
+          
+          	switch (cmd) {
+          	case RT_CMD_READ_CSHELL:
+          	case RT_CMD_READ_RT:
+          	case RT_CMD_WRITE_CSHELL:
+          	case RT_CMD_WRITE_RT:
+          		if (copy_from_user(&r, (void __user *)arg, sizeof(r)))
+          			return -EFAULT;
+          
+          		ret = kdbg_target_rw((pid_t)r.pid, r.addr, r.buf, r.size,
+          				     cmd == RT_CMD_WRITE_CSHELL ||
+          				     cmd == RT_CMD_WRITE_RT);
+          		return ret ? -EIO : 0;
+          
+          	case RT_CMD_BASE_CSHELL: {
+          		struct rt_res q;
+          		u64 base;
+          
+          		if (copy_from_user(&q, (void __user *)arg, sizeof(q)))
+          			return -EFAULT;
+          
+          		if (kdbg_target_base((pid_t)q.pid,
+          				     (const char __user *)(unsigned long)q.name,
+          				     &base))
+          			base = 0;
+          
+          		memcpy(&q, &base, sizeof(base));
+          		if (copy_to_user((void __user *)arg, &q, sizeof(q)))
+          			return -EFAULT;
+          		return 0;
+          	}
+          
+          	default:
+          		return -EINVAL;
+          	}
+          }
+          
+          static const struct file_operations rt_fops = {
+          	.owner		= THIS_MODULE,
+          	.unlocked_ioctl	= rt_ioctl,
+          #ifdef CONFIG_COMPAT
+          	.compat_ioctl	= rt_ioctl,
+          #endif
+          };
+          
+          static char		 rt_name[16];
+          static dev_t		 rt_dev;
+          static struct cdev	 rt_cdev;
+          static struct class	*rt_class;
+          static int		 rt_up;
+          
+          /*
+           * The same handler again under the plain names mods reach for, so an open of
+           * /dev/rt (or rtdev, rtkernel) lands here too.  The six-letter node above is
+           * the one the RT-aware scanners find; these are for everything else.
+           */
+          static struct miscdevice rt_alias[] = {
+          	{ .minor = MISC_DYNAMIC_MINOR, .name = "rt",
+          	  .fops = &rt_fops, .mode = 0666 },
+          	{ .minor = MISC_DYNAMIC_MINOR, .name = "rtdev",
+          	  .fops = &rt_fops, .mode = 0666 },
+          	{ .minor = MISC_DYNAMIC_MINOR, .name = "rtkernel",
+          	  .fops = &rt_fops, .mode = 0666 },
+          };
+          
+          static void kdbg_rtdev_init(void)
+          {
+          	static const char alpha[] = "BYNACDEFG";
+          	struct device *d;
+          	int tries, i;
+          	u32 r;
+          
+          	for (tries = 0; tries < 8; tries++) {
+          		for (i = 0; i < 6; i++) {
+          			get_random_bytes(&r, sizeof(r));
+          			rt_name[i] = alpha[r % (sizeof(alpha) - 1)];
+          		}
+          		rt_name[6] = '\0';
+          
+          		if (!alloc_chrdev_region(&rt_dev, 0, 1, rt_name))
+          			break;
+          	}
+          	if (tries == 8)
+          		return;
+          
+          	cdev_init(&rt_cdev, &rt_fops);
+          	rt_cdev.owner = THIS_MODULE;
+          	if (cdev_add(&rt_cdev, rt_dev, 1)) {
+          		unregister_chrdev_region(rt_dev, 1);
+          		return;
+          	}
+          
+          	rt_class = class_create(THIS_MODULE, rt_name);
+          	if (!IS_ERR(rt_class)) {
+          		d = device_create(rt_class, NULL, rt_dev, NULL, "%s", rt_name);
+          		(void)d;
+          	} else {
+          		rt_class = NULL;
+          	}
+          
+          	for (i = 0; i < (int)ARRAY_SIZE(rt_alias); i++)
+          		misc_register(&rt_alias[i]);	/* best effort */
+          
+          	rt_up = 1;
+          	pr_debug("kdbg: rt door is /dev/%s\n", rt_name);
+          }
+          
+          static void __maybe_unused kdbg_rtdev_exit(void)
+          {
+          	if (!rt_up)
+          		return;
+          
+          	for (int i = 0; i < (int)ARRAY_SIZE(rt_alias); i++)
+          		misc_deregister(&rt_alias[i]);
+          
+          	if (rt_class) {
+          		device_destroy(rt_class, rt_dev);
+          		class_destroy(rt_class);
+          		rt_class = NULL;
+          	}
+          
+          	cdev_del(&rt_cdev);
+          	unregister_chrdev_region(rt_dev, 1);
+          	rt_up = 0;
+          }
+          
           static int __init kdbg_core_init(void)
           {
           	kdbg_set_handler(kdbg_dispatch);
@@ -3869,12 +4122,14 @@ jobs:
           	kdbg_set_pvm(kdbg_pvm);
           	if (kdbg_compat)
           		kdbg_compat_init();
+          	kdbg_rtdev_init();
           	return 0;
           }
           
           #ifdef MODULE
           static void __exit kdbg_core_exit(void)
           {
+          	kdbg_rtdev_exit();
           	kdbg_compat_cleanup();
           	kdbg_hbp_cleanup();
           	kdbg_watch_off_all();	/* pages go back to normal before we leave */
