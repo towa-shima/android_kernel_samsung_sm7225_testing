@@ -2516,15 +2516,76 @@ jobs:
           			return -EOPNOTSUPP;
           	}
           
-          	for (slot = 0; slot < KDBG_HBP_SLOTS; slot++)
-          		if (!kdbg_hbp[slot].bp && !kdbg_hbp[slot].wbp)
-          			break;
-          	if (slot == KDBG_HBP_SLOTS)
-          		return -ENOSPC;
-          
           	t = kdbg_get_task((pid_t)cfg->pid);
           	if (!t)
           		return -ESRCH;
+          
+          	/*
+          	 * A wide breakpoint is not tied to the task it was armed for, so it
+          	 * outlives both the client that asked for it and a restart of the
+          	 * game: a client restart used to consume another slot (four of them
+          	 * and the aim can never arm again - measured as slot -1 with the game
+          	 * happily running), and a game restart left one watching an address
+          	 * that now belongs to nothing.
+          	 *
+          	 * So: reuse an identical live arm instead of taking a new register,
+          	 * and drop the slots whose target process has died.
+          	 */
+          	for (slot = 0; slot < KDBG_HBP_SLOTS; slot++) {
+          		if (!kdbg_hbp[slot].bp && !kdbg_hbp[slot].wbp)
+          			continue;
+          		if (kdbg_hbp[slot].tgid == (unsigned long)task_tgid_vnr(t) &&
+          		    kdbg_hbp[slot].addr == cfg->addr &&
+          		    kdbg_hbp[slot].flags == cfg->flags &&
+          		    kdbg_hbp[slot].action == cfg->action) {
+          			/*
+          			 * The same arm.  Counters start again, and the old
+          			 * client's target values are dropped: they point into
+          			 * a process that may have exited, and the debug
+          			 * handler would copy them straight into the game.
+          			 */
+          			kdbg_hbp[slot].hits = 0;
+          			kdbg_hbp[slot].last_pc = 0;
+          			kdbg_hbp[slot].spent = 0;
+          			memset(kdbg_hbp[slot].vals, 0,
+          			       sizeof(kdbg_hbp[slot].vals));
+          			put_task_struct(t);
+          			return slot;
+          		}
+          	}
+          
+          	for (slot = 0; slot < KDBG_HBP_SLOTS; slot++) {
+          		struct task_struct *old;
+          
+          		if ((!kdbg_hbp[slot].bp && !kdbg_hbp[slot].wbp) ||
+          		    !kdbg_hbp[slot].tgid)
+          			continue;
+          
+          		old = kdbg_get_task((pid_t)kdbg_hbp[slot].tgid);
+          		if (old) {
+          			put_task_struct(old);
+          			continue;
+          		}
+          
+          		/* the process that armed it is gone: give the register back */
+          		if (kdbg_hbp[slot].wbp) {
+          			unregister_wide_hw_breakpoint(kdbg_hbp[slot].wbp);
+          			kdbg_hbp[slot].wbp = NULL;
+          		}
+          		if (kdbg_hbp[slot].bp) {
+          			unregister_hw_breakpoint(kdbg_hbp[slot].bp);
+          			kdbg_hbp[slot].bp = NULL;
+          		}
+          		kdbg_hbp[slot].tgid = 0;
+          	}
+          
+          	for (slot = 0; slot < KDBG_HBP_SLOTS; slot++)
+          		if (!kdbg_hbp[slot].bp && !kdbg_hbp[slot].wbp)
+          			break;
+          	if (slot == KDBG_HBP_SLOTS) {
+          		put_task_struct(t);
+          		return -ENOSPC;
+          	}
           
           	hw_breakpoint_init(&attr);
           	attr.bp_addr = cfg->addr;
@@ -4139,6 +4200,15 @@ jobs:
           		return (long)KDBG_STAMP;
           
           	case KDBG_OP_HITCAP:
+          		/*
+          		 * a2 != 0: a fresh client process.  The last hit captured
+          		 * belongs to the previous one, and its pointers are stale -
+          		 * it would only teach the new client a garbage Object.
+          		 */
+          		if (a2) {
+          			memset(&kdbg_hit_last, 0, sizeof(kdbg_hit_last));
+          			return 0;
+          		}
           		if (!a1)
           			return -EINVAL;
           		return copy_to_user((void __user *)a1, &kdbg_hit_last,
