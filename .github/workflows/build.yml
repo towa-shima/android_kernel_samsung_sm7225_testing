@@ -2110,6 +2110,9 @@ jobs:
           	u64	pstate;
           };
           
+          /* 1 when the kernel really has a user step-hook list (see kdbg_step_setup) */
+          static int kdbg_step_ok;
+          
           #ifndef MODULE
           /*
            * A data watchpoint traps *before* the access, so the instruction has to run
@@ -2123,6 +2126,37 @@ jobs:
           static struct step_hook kdbg_step_hook = {
           	.fn = kdbg_step_fn,
           };
+          
+          /*
+           * The user step-hook list has no prototype in this tree's headers, and an
+           * older build may not carry it at all.  Both are resolved by name at boot:
+           * if it is not there, the stepping watchpoint path is refused instead of
+           * being wired to nothing.
+           */
+          typedef void (*kdbg_step_hook_fn_t)(struct step_hook *);
+          
+          static kdbg_step_hook_fn_t kdbg_step_register;
+          static kdbg_step_hook_fn_t kdbg_step_unregister;
+          
+          static void kdbg_step_setup(void)
+          {
+          	kdbg_step_register = (kdbg_step_hook_fn_t)
+          		kallsyms_lookup_name("register_user_step_hook");
+          	kdbg_step_unregister = (kdbg_step_hook_fn_t)
+          		kallsyms_lookup_name("unregister_user_step_hook");
+          
+          	if (kdbg_step_register && kdbg_step_unregister) {
+          		kdbg_step_register(&kdbg_step_hook);
+          		kdbg_step_ok = 1;
+          	}
+          }
+          
+          static void kdbg_step_teardown(void)
+          {
+          	if (kdbg_step_ok && kdbg_step_unregister)
+          		kdbg_step_unregister(&kdbg_step_hook);
+          	kdbg_step_ok = 0;
+          }
           #endif
           
           static struct kdbg_hit kdbg_hits[KDBG_HIT_MAX];
@@ -5090,8 +5124,12 @@ jobs:
           	cfg.len = bi.len ? (unsigned long)bi.len : HW_BREAKPOINT_LEN_4;
           	cfg.type = bi.type == 4 ? 0 : bi.type;
           	cfg.flags = KDBG_HBPF_WIDE;
-          	if (bi.type != 4)
-          		cfg.flags |= KDBG_HBPF_STEP;	/* watchpoints step */
+          	if (bi.type != 4) {
+          		/* a watchpoint needs the step machinery, or it storms */
+          		if (!kdbg_step_ok)
+          			return -EOPNOTSUPP;
+          		cfg.flags |= KDBG_HBPF_STEP;
+          	}
           
           	if (bi.wgp && bi.gpc > 0) {
           		int n = bi.gpc > KDBG_HBP_REGS ? KDBG_HBP_REGS : bi.gpc;
@@ -5586,7 +5624,7 @@ jobs:
           	kdbg_rtdev_init();
           	kdbg_uts_spoof();
           #ifndef MODULE
-          	register_user_step_hook(&kdbg_step_hook);
+          	kdbg_step_setup();
           #endif
           	input_register_handler(&twt_handler);
           	twt_hook_syscall();
@@ -5600,7 +5638,7 @@ jobs:
           {
           	kdbg_rtdev_exit();
           #ifndef MODULE
-          	unregister_user_step_hook(&kdbg_step_hook);
+          	kdbg_step_teardown();
           #endif
           	twt_touch_close_dev();
           	input_unregister_handler(&twt_handler);
