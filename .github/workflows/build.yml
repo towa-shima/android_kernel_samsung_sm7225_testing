@@ -355,7 +355,15 @@ jobs:
           	KDBG_OP_HBP_VALS   = 19,/* a1=slot a2=&struct kdbg_hbp_set -> 0	*/
           
           	/* What build this is; a stale flash is otherwise invisible. */
-          	KDBG_OP_VERSION    = 20,/* -> KDBG_STAMP				*/
+          	KDBG_OP_VERSION    = 20,
+          
+          	/*
+          	 * The last hit OnCalcDamage was given, as the game built it: Object,
+          	 * Collider, Location and group, kept in kernel memory and copied back
+          	 * to the caller here - the only way it can reach our process, because
+          	 * the debug handler runs with the GAME's mm and cannot write ours.
+          	 */
+          	KDBG_OP_HITCAP     = 21,/* a1=&struct kdbg_hitcap -> 0		*//* -> KDBG_STAMP				*/
           
           	KDBG_OP_HIDE       = 17,
           
@@ -2093,6 +2101,13 @@ jobs:
           static struct kdbg_hbp kdbg_hbp[KDBG_HBP_SLOTS];
           
           /*
+           * The last hit the game built, kept here rather than copied to the client:
+           * the debug handler runs on the game's mm, so a copy to our process's buffer
+           * fails silently.  The door reads this back from the kernel instead.
+           */
+          static struct kdbg_hitcap kdbg_hit_last;
+          
+          /*
            * The hit record a mod reads back: its HWBP_HIT_ITEM, 296 bytes, with the
            * whole register file as it stood at the trap.  Written from the debug
            * exception, so nothing here allocates or sleeps.
@@ -2349,6 +2364,16 @@ jobs:
           			pagefault_disable();
           
           			/* what the game itself had, before we touch it */
+          			kdbg_hit_last.filled = 1;
+          			__copy_from_user(&kdbg_hit_last.obj,
+          					 (void __user *)(hi + 0x18), 8);
+          			__copy_from_user(&kdbg_hit_last.col,
+          					 (void __user *)(hi + 0x20), 8);
+          			__copy_from_user(&kdbg_hit_last.loc[0],
+          					 (void __user *)(hi + 0x28), 12);
+          			__copy_from_user(&kdbg_hit_last.group,
+          					 (void __user *)(hi + 0x64), 4);
+          
           			if (capp) {
           				struct kdbg_hitcap hc;
           
@@ -4112,6 +4137,12 @@ jobs:
           
           	case KDBG_OP_VERSION:
           		return (long)KDBG_STAMP;
+          
+          	case KDBG_OP_HITCAP:
+          		if (!a1)
+          			return -EINVAL;
+          		return copy_to_user((void __user *)a1, &kdbg_hit_last,
+          				    sizeof(kdbg_hit_last)) ? -EFAULT : 0;
           
           	case KDBG_OP_SHARE:
           		return kdbg_share_file((pid_t)a1, (int)a2, a3, a4);
