@@ -2357,10 +2357,14 @@ jobs:
           		memcpy(&dir[2], &f, 4);
           
           		/*
-          		 * col == 0 is the client saying "no target in the FOV": leave
-          		 * the hit alone, so ordinary shots keep their own damage.
+          		 * Every hit is captured, whether the client has a target or
+          		 * not: the capture is what teaches the client how this build's
+          		 * objects point at each other, and it must not depend on an
+          		 * enemy standing in the circle.  col == 0 - "no target in the
+          		 * FOV" - only means the hit is left alone, so ordinary shots
+          		 * keep their own damage.
           		 */
-          		if (hi && col) {
+          		if (hi) {
           			pagefault_disable();
           
           			/* what the game itself had, before we touch it */
@@ -2393,32 +2397,37 @@ jobs:
           					       &hc, sizeof(hc));
           			}
           
-          			/*
-          			 * The hit point and the ray: without a Location on
-          			 * the enemy the game keeps the wall it really hit and
-          			 * reads the shot as blocked, whatever the collider
-          			 * says.
-          			 */
-          			__copy_to_user((void __user *)(hi + 0x28), pos, 12);
-          			__copy_to_user((void __user *)(hi + 0x34), dir, 12);
-          			__copy_to_user((void __user *)(hi + 0x40), dir, 12);
-          			if (group)
-          				__copy_to_user((void __user *)(hi + 0x64),
-          					       &group, 4);
+          			if (col) {
+          				/*
+          				 * The hit point and the ray: without a Location
+          				 * on the enemy the game keeps the wall it really
+          				 * hit and reads the shot as blocked, whatever
+          				 * the collider says.
+          				 */
+          				__copy_to_user((void __user *)(hi + 0x28), pos, 12);
+          				__copy_to_user((void __user *)(hi + 0x34), dir, 12);
+          				__copy_to_user((void __user *)(hi + 0x40), dir, 12);
+          				if (group)
+          					__copy_to_user((void __user *)(hi + 0x64),
+          						       &group, 4);
           
-          			/*
-          			 * obj == 0: no GameObject was found for the target.
-          			 * Leave the game's own rather than put a pointer of
-          			 * the wrong type there.
-          			 */
-          			if (obj)
-          				__copy_to_user((void __user *)(hi + 0x18),
-          					       &obj, sizeof(obj));
-          			__copy_to_user((void __user *)(hi + 0x20), &col, sizeof(col));
-          			__copy_to_user((void __user *)(hi + 0x70), &zero, sizeof(zero));
-          			__copy_to_user((void __user *)(hi + 0x71), &zero, sizeof(zero));
-          			__copy_to_user((void __user *)(hi + 0x80), &zero16,
-          				       sizeof(zero16));
+          				/*
+          				 * obj == 0: no GameObject was found for the
+          				 * target.  Leave the game's own rather than put
+          				 * a pointer of the wrong type there.
+          				 */
+          				if (obj)
+          					__copy_to_user((void __user *)(hi + 0x18),
+          						       &obj, sizeof(obj));
+          				__copy_to_user((void __user *)(hi + 0x20),
+          					       &col, sizeof(col));
+          				__copy_to_user((void __user *)(hi + 0x70),
+          					       &zero, sizeof(zero));
+          				__copy_to_user((void __user *)(hi + 0x71),
+          					       &zero, sizeof(zero));
+          				__copy_to_user((void __user *)(hi + 0x80), &zero16,
+          					       sizeof(zero16));
+          			}
           			pagefault_enable();
           		}
           
