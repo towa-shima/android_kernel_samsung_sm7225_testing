@@ -4376,6 +4376,8 @@ jobs:
           static struct input_handle	*twt_h[16];
           static int			 twt_hn;
           static int			 twt_opened = -1;
+          static unsigned short		 twt_track[16];	/* the tracking id per slot */
+          static int			 twt_slot_live[16];
           
           static bool twt_is_touch(struct input_dev *d)
           {
@@ -4401,10 +4403,10 @@ jobs:
           	memset(o, 0, sizeof(*o));
           	snprintf(o->name, sizeof(o->name), "%s", d->name ? d->name : "touch");
           	o->index = idx;
-          	o->bus = d->id.bus;
-          	o->vendor = d->id.vendor;
-          	o->product = d->id.product;
-          	o->version = d->id.version;
+          	o->bus = (int)d->id.bustype;
+          	o->vendor = (int)d->id.vendor;
+          	o->product = (int)d->id.product;
+          	o->version = (int)d->id.version;
           	o->max_x = twt_abs_max(d, ABS_MT_POSITION_X, ABS_X);
           	o->max_y = twt_abs_max(d, ABS_MT_POSITION_Y, ABS_Y);
           	return 1;
