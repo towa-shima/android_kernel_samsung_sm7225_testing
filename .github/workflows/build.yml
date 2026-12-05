@@ -577,7 +577,7 @@ jobs:
           };
           
           /* Reported by KDBG_OP_VERSION.  Bump the last digit on a behaviour change. */
-          #define KDBG_STAMP	0x4B4442470008ULL	/* "KDBG" + build */
+          #define KDBG_STAMP	0x4B4442470009ULL	/* "KDBG" + build: +hit capture op21 */
           
           /*
            * What a breakpoint hit is told, written into the slot's vals[] so the
