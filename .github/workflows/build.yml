@@ -206,36 +206,58 @@ jobs:
         working-directory: ${{ github.workspace }}/kernel
         run: |
           set -e
-          DEF="arch/arm64/configs/vendor/m23xq_eur_open_defconfig"
-          [ -f "$DEF" ] || DEF="arch/arm64/configs/vendor/lito-perf_defconfig"
-          [ -f "$DEF" ] || { echo "no defconfig"; ls arch/arm64/configs/vendor/ | head -30; exit 1; }
+          DEF="arch/arm64/configs/vendor/lito-perf_defconfig"
+          COMMON="arch/arm64/configs/vendor/samsung/lito-sec-common.config"
+          LAST="arch/arm64/configs/vendor/samsung/m23xq.config"
+          [ -f "$DEF" ] || { echo "no $DEF"; ls arch/arm64/configs/vendor/ | head -30; exit 1; }
           echo "defconfig: $DEF"
+
+          # Everything is checked before it is touched.
+          #
+          # The device is configured by merging three files - this base, then
+          # the Samsung common config, then the per-device one - and the
+          # fragments win.  Disabling a symbol the fragments depend on is what
+          # turns a config into a failed build: the NFC core was the last one,
+          # and with it off the NFC stack the Samsung configs enable had
+          # nothing to link against.  So a symbol is only touched when it
+          # exists in this tree and no Samsung fragment mentions it or a child
+          # of it.
+          grep -rhE '^config [A-Z0-9_]+' --include='Kconfig*' . |
+            awk '{print $2}' | sort -u > /tmp/syms.txt
+          echo "symbols in this tree: $(wc -l < /tmp/syms.txt)"
+
+          off() {
+            o=$1
+            if ! grep -qx "$o" /tmp/syms.txt; then
+              echo "  skip $o: not in this tree"
+              return 0
+            fi
+            if grep -qE "^#? ?CONFIG_${o}(_|=| )" "$COMMON" "$LAST"; then
+              echo "  skip $o: a Samsung config sets it"
+              return 0
+            fi
+            sed -i -e "/^CONFIG_${o}=/d" -e "/^# CONFIG_${o} is not set\$/d" "$DEF"
+            printf '# CONFIG_%s is not set\n' "$o" >> "$DEF"
+            echo "  off $o"
+          }
 
           # A .ko built outside the tree is unsigned, and MODULE_SIG_FORCE
           # would refuse every one of them.
+          off MODULE_SIG
+          off MODULE_SIG_FORCE
           sed -i -e '/^CONFIG_MODULE_FORCE_LOAD=/d' -e '/^# CONFIG_MODULE_FORCE_LOAD is not set$/d' "$DEF"
           printf 'CONFIG_MODULE_FORCE_LOAD=y\n' >> "$DEF"
 
-          if grep -q 'CONFIG_MODULE_SIG=y' "$DEF"; then
-            sed -i -e '/^CONFIG_MODULE_SIG=/d' -e '/^# CONFIG_MODULE_SIG is not set$/d' \
-                   -e '/^CONFIG_MODULE_SIG_FORCE=/d' -e '/^# CONFIG_MODULE_SIG_FORCE is not set$/d' "$DEF"
-            printf '# CONFIG_MODULE_SIG is not set\n' >> "$DEF"
-          fi
-
-          # This tree force-enables it past any defconfig.
+          # This tree force-enables signing past any defconfig.
           F=kernel/module.c
           if grep -q '^static bool sig_enforce = IS_ENABLED(CONFIG_MODULE_SIG_FORCE);$' "$F"; then
             sed -i 's/^static bool sig_enforce = IS_ENABLED(CONFIG_MODULE_SIG_FORCE);$/static bool sig_enforce = false;/' "$F"
             echo "sig_enforce forced off in kernel/module.c"
           fi
 
-          # Nothing here is needed on a phone, and each one costs time in a
-          # hot path somewhere: lockdep and the debug checks are the expensive
-          # ones, tracing the rest.  INIT_ON_ALLOC/FREE and PAGE_POISONING are
-          # the security defaults that zero or poison memory on every
-          # allocation - the largest single cost left in a stock kernel.  The
-          # filesystems and radios at the end have no hardware or no user on
-          # this phone.
+          # The debug and tracing machinery, and the two memory-security
+          # defaults that zero memory on every allocation.  Each is skipped
+          # automatically if this tree or the Samsung configs want it.
           for o in DEBUG_INFO DEBUG_INFO_REDUCED DEBUG_KERNEL FTRACE KPROBES UPROBES \
                    FUNCTION_TRACER IRQSOFF_TRACER PREEMPT_TRACER SCHED_DEBUG SCHEDSTATS \
                    SCHED_INFO LATENCYTOP SLUB_DEBUG LOCKDEP PROVE_LOCKING DEBUG_LOCK_ALLOC \
@@ -243,12 +265,8 @@ jobs:
                    DEBUG_SG DEBUG_NOTIFIERS DEBUG_CREDENTIALS RCU_TRACE BLK_DEV_IO_TRACE \
                    STACK_TRACER TIMER_STATS CGROUP_DEBUG \
                    INIT_ON_ALLOC_DEFAULT_ON INIT_ON_FREE_DEFAULT_ON PAGE_POISONING \
-                   KALLSYMS_ALL \
-                   NFC HAMRADIO ATM WAN \
-                   NTFS_FS HFS_FS HFSPLUS_FS JFS_FS OCFS2_FS REISERFS_FS GFS2_FS \
-                   BTRFS_FS NILFS2_FS; do
-            sed -i -e "/^CONFIG_${o}=/d" -e "/^# CONFIG_${o} is not set\$/d" "$DEF"
-            printf '# CONFIG_%s is not set\n' "$o" >> "$DEF"
+                   KALLSYMS_ALL; do
+            off $o
           done
 
           # Optimise for speed, not for size.
@@ -258,40 +276,19 @@ jobs:
                  -e '/^CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3=/d' "$DEF"
           printf 'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y\n' >> "$DEF"
 
-          # Preemption: full is the lowest latency, voluntary is closer to
-          # what the OEM shipped.  Switchable on the run page.
-          for o in PREEMPT_NONE PREEMPT_VOLUNTARY PREEMPT; do
-            sed -i -e "/^CONFIG_${o}=/d" -e "/^# CONFIG_${o} is not set\$/d" "$DEF"
-          done
-          if [ "${{ inputs.preempt }}" = "voluntary" ]; then
-            printf 'CONFIG_PREEMPT_VOLUNTARY=y\n' >> "$DEF"
-          else
-            printf 'CONFIG_PREEMPT=y\n' >> "$DEF"
-          fi
-
-          # schedutil is what this SoC is tuned around; BBR for the network.
-          for o in CPU_FREQ_DEFAULT_GOV_SCHEDUTIL DEFAULT_TCP_CONG; do
-            sed -i -e "/^CONFIG_${o}=/d" -e "/^# CONFIG_${o} is not set\$/d" "$DEF"
-          done
+          # schedutil is what this SoC is tuned around; the tree already sets
+          # preemption to full.
+          sed -i -e '/^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=/d' \
+                 -e '/^# CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL is not set$/d' "$DEF"
           printf 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y\n' >> "$DEF"
-          printf 'CONFIG_TCP_CONG_BBR=y\n' >> "$DEF"
-          printf 'CONFIG_DEFAULT_TCP_CONG="bbr"\n' >> "$DEF"
-
-          # And what someone else's .ko will need if this kernel is used with
-          # one: perf events for hardware breakpoints, kallsyms to resolve by
-          # name, modules and their unload path.
-          for o in PERF_EVENTS HAVE_HW_BREAKPOINT KALLSYMS MODULES \
-                   MODULE_UNLOAD IKCONFIG IKCONFIG_PROC; do
-            grep -q "^CONFIG_${o}=y" "$DEF" && continue
-            sed -i -e "/^# CONFIG_${o} is not set\$/d" -e "/^CONFIG_${o}=m\$/d" "$DEF"
-            printf 'CONFIG_%s=y\n' "$o" >> "$DEF"
-          done
 
           # Deduplicate, keeping the order: the appended lines have to stay
           # last, because in a defconfig the last entry wins.
           awk '!seen[$0]++' "$DEF" > "$DEF.new" && mv "$DEF.new" "$DEF"
-          echo "--- our lines ---"
-          grep -n 'PREEMPT\|CC_OPTIMIZE\|MODULE_SIG\|MODULE_FORCE_LOAD\|DEFAULT_TCP_CONG\|SCHEDUTIL' "$DEF"
+
+          echo "--- what this step changed in the base ---"
+          git diff --stat -- "$DEF" || true
+          grep -n 'CC_OPTIMIZE\|SCHEDUTIL\|MODULE_SIG\|MODULE_FORCE_LOAD' "$DEF"
 
       - name: Build kernel
         working-directory: ${{ github.workspace }}/kernel
