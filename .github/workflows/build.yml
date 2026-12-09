@@ -2267,7 +2267,7 @@ jobs:
           	 */
           	if (guard) {
           		if (h->wbp)
-          			perf_event_enable(this_cpu_ptr(h->wbp));
+          			perf_event_enable(*this_cpu_ptr(h->wbp));
           		else if (h->bp)
           			perf_event_enable(h->bp);
           	} else if (h->record) {
@@ -2288,8 +2288,12 @@ jobs:
           	if (!kdbg_step_ok)
           		return 0;
           
+          	/*
+          	 * wbp is a per-CPU array of events, so this CPU's event is one
+          	 * dereference past the per-CPU slot.
+          	 */
           	if (h->wbp)
-          		perf_event_disable(this_cpu_ptr(h->wbp));
+          		perf_event_disable(*this_cpu_ptr(h->wbp));
           	else if (h->bp)
           		perf_event_disable(h->bp);
           
