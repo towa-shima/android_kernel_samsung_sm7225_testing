@@ -638,7 +638,7 @@ jobs:
           };
           
           /* Reported by KDBG_OP_VERSION.  Bump the last digit on a behaviour change. */
-          #define KDBG_STAMP	0x4B444247000AULL	/* "KDBG" + build: aim vals[3] flag */
+          #define KDBG_STAMP	0x4B444247000BULL	/* "KDBG" + build: no-fault scan reads */
           
           /*
            * What a breakpoint hit is told, written into the slot's vals[] so the
@@ -1928,7 +1928,7 @@ jobs:
           
           static int kdbg_copy_page(struct task_struct *t, struct mm_struct *mm,
           			  unsigned long va, void __user *ubuf, size_t n,
-          			  bool write, bool *hole)
+          			  bool write, bool nofault, bool *hole)
           {
           	unsigned long pfn = 0;
           	void *kva = NULL;
@@ -1957,6 +1957,20 @@ jobs:
           	if (!write) {
           		if (!kdbg_va_to_kaddr(mm, va, &kva, &pfn))
           			return copy_to_user(ubuf, kva, n) ? -EFAULT : 0;
+          
+          		/*
+          		 * A scan asks for "what is in memory RIGHT NOW", not for the
+          		 * page to be brought in.  Faulting is what the fallback below
+          		 * does, and doing it for a whole-file sweep pulled hundreds of
+          		 * megabytes of the game's own code in from storage - the
+          		 * device ran out of memory and the game and Termux were both
+          		 * killed.  A page that is not present is a hole, and a hole is
+          		 * a zero, not a reason to go to disk.
+          		 */
+          		if (nofault) {
+          			*hole = true;
+          			return 0;
+          		}
           	}
           
           	/*
@@ -1999,7 +2013,7 @@ jobs:
           }
           
           static long kdbg_rw(pid_t pid, unsigned long addr, void __user *ubuf,
-          		    unsigned long len, bool write, bool hole_ok)
+          		    unsigned long len, bool write, bool hole_ok, bool nofault)
           {
           	struct task_struct *t;
           	struct mm_struct *mm;
@@ -2038,7 +2052,8 @@ jobs:
           				 PAGE_SIZE - (va & ~PAGE_MASK));
           		bool hole = false;
           
-          		ret = kdbg_copy_page(t, mm, va, ubuf + done, n, write, &hole);
+          		ret = kdbg_copy_page(t, mm, va, ubuf + done, n, write,
+          				     nofault, &hole);
           		if (ret)
           			break;
           
@@ -3297,7 +3312,7 @@ jobs:
           			return -EINVAL;
           
           		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size,
-          			    false, false);
+          			    false, false, false);
           		kdbg_xfer_note(cm.size, r == (long)cm.size);
           		return r == (long)cm.size ? 0 : (r < 0 ? r : -EFAULT);
           	}
@@ -3319,7 +3334,7 @@ jobs:
           			return -EINVAL;
           
           		r = kdbg_rw(cm.pid, cm.addr, (void __user *)cm.buffer, cm.size,
-          			    true, false);
+          			    true, false, false);
           		kdbg_xfer_note(cm.size, r == (long)cm.size);
           		return r == (long)cm.size ? 0 : (r < 0 ? r : -EFAULT);
           	}
@@ -3824,7 +3839,7 @@ jobs:
           			break;
           		}
           		r = kdbg_rw(h.pid, h.addr, (void __user *)&uc->data, h.size,
-          			    cmd == KDBG_NA_CMD_WRITE, false);
+          			    cmd == KDBG_NA_CMD_WRITE, false, false);
           		h.result = (r == (long)h.size) ? 0 : (r < 0 ? r : -EIO);
           		break;
           
@@ -3952,7 +3967,7 @@ jobs:
           
           		r = kdbg_rw(pid, (unsigned long)ri[i].iov_base,
           			    (void __user *)li[i].iov_base, len,
-          			    vm_write != 0, false);
+          			    vm_write != 0, false, false);
           		kdbg_xfer_note(len, r == (long)len);
           
           		if (r < 0) {
@@ -4003,7 +4018,7 @@ jobs:
           
           		if (kdbg_rw(pid, (unsigned long)(addr + done),
           			    (void __user *)(unsigned long)(buf + done),
-          			    n, write != 0, true))
+          			    n, write != 0, true, false))
           			return -EIO;
           		done += n;
           	}
@@ -4213,7 +4228,7 @@ jobs:
            * result so one bad address costs one entry rather than the batch.
            */
           static long kdbg_xfer_batch(struct kdbg_xfer __user *uent, unsigned int count,
-          			    bool write)
+          			    bool write, bool nofault)
           {
           	unsigned int i;
           
@@ -4231,7 +4246,7 @@ jobs:
           		} else {
           			long r = kdbg_rw(e.pid, (unsigned long)e.addr,
           					 (void __user *)(unsigned long)e.buf,
-          					 e.len, write, true);
+          					 e.len, write, true, nofault);
           
           			e.result = r;
           			kdbg_xfer_note(e.len, r == (long)e.len);
@@ -4340,13 +4355,13 @@ jobs:
           		return KDBG_MAGIC;
           
           	case KDBG_OP_READ: {
-          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, false, true);
+          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, false, true, false);
           
           		kdbg_xfer_note(a4, r == (long)a4);
           		return r;
           	}
           	case KDBG_OP_WRITE: {
-          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, true, true);
+          		long r = kdbg_rw((pid_t)a1, a2, (void __user *)a3, a4, true, true, false);
           
           		kdbg_xfer_note(a4, r == (long)a4);
           		return r;
@@ -4436,8 +4451,14 @@ jobs:
           				 (struct kdbg_maps_req __user *)a2);
           
           	case KDBG_OP_XFER:
+          		/*
+          		 * a3: 0 = read (fault if needed), 1 = write, 2 = read with no
+          		 * faulting at all - a scan wants what is resident and must not
+          		 * pull the target's pages in from storage.
+          		 */
           		return kdbg_xfer_batch((struct kdbg_xfer __user *)a1,
-          				       (unsigned int)a2, a3 != 0);
+          				       (unsigned int)a2,
+          				       a3 == 1, a3 == 2);
           
           	case KDBG_OP_HBP_VALS:
           		return kdbg_hbp_vals((int)a1,
