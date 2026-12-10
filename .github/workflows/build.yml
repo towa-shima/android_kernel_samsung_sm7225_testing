@@ -1635,6 +1635,7 @@ jobs:
            * /proc/<pid>/mem does, so a read-only mapping can be written too.
            */
           #include <linux/kernel.h>
+          #include <linux/jiffies.h>
           #include <linux/sched.h>
           #include <linux/sched/mm.h>
           #include <linux/percpu.h>
@@ -2155,6 +2156,7 @@ jobs:
           	unsigned long		vals[KDBG_HBP_REGS];
           	unsigned long		record;		/* keep a hit record for the client */
           	unsigned long		flags;		/* KDBG_HBPF_* as armed */
+          	unsigned long		fed;		/* jiffies of the last valid feed */
           };
           
           static struct kdbg_hbp kdbg_hbp[KDBG_HBP_SLOTS];
@@ -2358,7 +2360,9 @@ jobs:
           	spin_unlock_irqrestore(&kdbg_hit_lock, flags);
           }
           
+          #ifdef CONFIG_ARM64
           static float kdbg_rsqrt(float x);
+          #endif
           
           static void kdbg_hbp_triggered(struct perf_event *bp,
           			       struct perf_sample_data *data,
@@ -2445,6 +2449,7 @@ jobs:
           		regs->pc += 4;
           		break;
           	case KDBG_ACT_AIM: {
+          #ifdef CONFIG_ARM64
           		struct user_fpsimd_state *st = &current->thread.uw.fpsimd_state;
           		float o[3], t[3], d[3], l2, inv;
           		unsigned long mv = h->reg < 31 ? (u32)regs->regs[h->reg] : 0;
@@ -2452,13 +2457,16 @@ jobs:
           		u32 bits;
           
           		/*
-          		 * vals[3] is the client's "a target is in the circle" flag.
-          		 * Without it every shot that had no enemy picked would be
-          		 * aimed at whatever stale point the slot still held - or,
-          		 * with a fresh slot, at the world origin.  Zero means leave
-          		 * the ray exactly as the game built it.
+          		 * vals[3] is the client's "a target is in the circle" flag and
+          		 * the slot remembers when that feed arrived.  Without it every
+          		 * shot that had no enemy picked would be aimed at whatever
+          		 * stale point the slot still held - or, with a fresh slot, at
+          		 * the world origin - and a client that died would keep aiming
+          		 * shots forever.  Zero, or a feed older than 120 ms, leaves the
+          		 * ray exactly as the game built it.
           		 */
-          		if (!h->vals[3])
+          		if (!h->vals[3] || !h->fed ||
+          		    time_after(jiffies, h->fed + msecs_to_jiffies(120)))
           			act = 0;
           		else if (h->value &&
           			 mv != h->value && mv != h->value + 8)
@@ -2501,6 +2509,11 @@ jobs:
           			regs->pc += 4;
           			h->spent = 3;
           		}
+          #else
+          		/* 32-bit: no float support in this ABI, and the arm refuses
+          		 * the action at HBP_SET, so this is unreachable. */
+          		regs->pc += 4;
+          #endif
           		break;
           	}
           
@@ -2685,7 +2698,14 @@ jobs:
           }
           
           /* x^-0.5 for the aim: one Newton step on the bit-trick seed is enough for a
-           * direction vector, and it costs no library call. */
+           * direction vector, and it costs no library call.
+           *
+           * arm64 only: the 32-bit ARM kernel is built with an ABI that has no float
+           * support at all ('aapcs', general registers only), and the compiler refuses
+           * a float type there.  Nothing is lost - the aim action needs the step hook,
+           * which is arm64 in this tree, so a 32-bit build could never arm it.
+           */
+          #ifdef CONFIG_ARM64
           static float kdbg_rsqrt(float x)
           {
           	u32 i;
@@ -2700,6 +2720,7 @@ jobs:
           	y = y * (1.5f - 0.5f * x * y * y);
           	return y;
           }
+          #endif /* CONFIG_ARM64 */
           
           /* live targets for KDBG_ACT_HITINFO, without re-arming */
           static long kdbg_hbp_vals(int slot, const struct kdbg_hbp_set __user *u)
@@ -2720,6 +2741,15 @@ jobs:
           	kdbg_hbp[slot].vals[4] = s.v4;
           	kdbg_hbp[slot].vals[5] = s.group;
           	kdbg_hbp[slot].vals[6] = s.cap;
+          
+          	/*
+          	 * How fresh the aim target is.  The client clears it at the top of
+          	 * every tick and sets it again only for a target it is willing to
+          	 * shoot, so the time this feed arrived is what the aim action checks:
+          	 * a client that died or stopped feeding cannot leave a slot aiming
+          	 * every later shot at its last point.
+          	 */
+          	kdbg_hbp[slot].fed = s.v3 ? jiffies : 0;
           	return 0;
           }
           
@@ -2793,6 +2823,7 @@ jobs:
           			kdbg_hbp[slot].hits = 0;
           			kdbg_hbp[slot].last_pc = 0;
           			kdbg_hbp[slot].spent = 0;
+          			kdbg_hbp[slot].fed = 0;
           			memset(kdbg_hbp[slot].vals, 0,
           			       sizeof(kdbg_hbp[slot].vals));
           			put_task_struct(t);
@@ -2885,6 +2916,7 @@ jobs:
           			       ? KDBG_HBP_REGS : cfg->nregs;
           	memcpy(kdbg_hbp[slot].regs, cfg->regs, sizeof(kdbg_hbp[slot].regs));
           	memcpy(kdbg_hbp[slot].vals, cfg->vals, sizeof(kdbg_hbp[slot].vals));
+          	kdbg_hbp[slot].fed = 0;
           
           	put_task_struct(t);
           
