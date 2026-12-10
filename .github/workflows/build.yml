@@ -561,19 +561,24 @@ jobs:
            * KDBG_ACT_AIM (11): aim the shot itself, the way the reference does it.
            *
            * Armed on the instruction where the ray is already laid out - origin in
-           * s0-s2, direction in s3-s5 (the two Vector3s of Physics.Raycast) - it reads
-           * the origin from those registers, takes the target point from vals[0..2],
-           * normalises (target - origin) and writes it over s3-s5.  The instruction then
-           * runs, so the game's own raycast goes where we aimed it and everything after
-           * it - hit info, damage, the server - is legitimate.
+           * s0-s2, direction in s3-s5 (the two Vector3s of Physics.Raycast) - it writes
+           * the client's direction over s3-s5.  The instruction then runs, so the game's
+           * own raycast goes where we aimed it and everything after it - hit info,
+           * damage, the server - is legitimate.
+           *
+           * The direction arrives READY-MADE, because the driver is compiled with an
+           * ABI that has no float support: the client subtracts and normalises (it has
+           * the game's shot start point through AimingInfo) and sends three float bit
+           * patterns.  The kernel never touches a float here.
            *
            *   reg    register holding a value to filter on (0 = x0)
            *   value  only act when regs[reg] & 0xffffffff is this pointer or this+8
            *          (the local player/object); 0 = act on every hit
-           *   vals   the target point: vals[0..2] hold x, y and z, one float each in
-           *          the low 32 bits; vals[3] is the client's "a target is in the
-           *          circle" flag and the action does nothing while it is zero, so
-           *          a shot with no pick keeps the game's own direction
+           *   vals   vals[0..2] are the direction: x, y and z, one float each in the
+           *          low 32 bits; vals[3] is the client's "a target is in the circle"
+           *          flag, and the action does nothing while it is zero or while the
+           *          feed is older than 120 ms, so a shot with no pick - or one after
+           *          the client died - keeps the game's own direction
            */
           #define KDBG_ACT_AIM	11
           
@@ -1688,6 +1693,7 @@ jobs:
           
           #include "kdbg.h"
           
+          
           /* ------------------------------------------------------------------ copies */
           /*
            * The driver is reached two ways, and they need different copies.
@@ -2360,9 +2366,6 @@ jobs:
           	spin_unlock_irqrestore(&kdbg_hit_lock, flags);
           }
           
-          #ifdef CONFIG_ARM64
-          static float kdbg_rsqrt(float x);
-          #endif
           
           static void kdbg_hbp_triggered(struct perf_event *bp,
           			       struct perf_sample_data *data,
@@ -2449,55 +2452,44 @@ jobs:
           		regs->pc += 4;
           		break;
           	case KDBG_ACT_AIM: {
-          #ifdef CONFIG_ARM64
-          		struct user_fpsimd_state *st = &current->thread.uw.fpsimd_state;
-          		float o[3], t[3], d[3], l2, inv;
+          		/*
+          		 * The direction arrives as three float BIT PATTERNS - the
+          		 * client's own normalized (target - origin), computed from the
+          		 * game's shot start point - so there is no floating point in
+          		 * this file at all.  This is the same trick the turn and
+          		 * rt-hook actions use, and it is not a style choice: the
+          		 * kernel is compiled with an ABI that has no float support, so
+          		 * a single `float` here fails the build.
+          		 *
+          		 *   vals[0..2]  the direction: x, y and z, one float each in
+          		 *               the low 32 bits
+          		 *   vals[3]     the "a target is in the circle" flag; the slot
+          		 *               also remembers when that feed arrived, so a
+          		 *               client that died cannot keep aiming later shots
+          		 *   reg, value  optional filter, as before
+          		 */
           		unsigned long mv = h->reg < 31 ? (u32)regs->regs[h->reg] : 0;
           		int act = 1;
-          		u32 bits;
+          		int i;
           
-          		/*
-          		 * vals[3] is the client's "a target is in the circle" flag and
-          		 * the slot remembers when that feed arrived.  Without it every
-          		 * shot that had no enemy picked would be aimed at whatever
-          		 * stale point the slot still held - or, with a fresh slot, at
-          		 * the world origin - and a client that died would keep aiming
-          		 * shots forever.  Zero, or a feed older than 120 ms, leaves the
-          		 * ray exactly as the game built it.
-          		 */
           		if (!h->vals[3] || !h->fed ||
           		    time_after(jiffies, h->fed + msecs_to_jiffies(120)))
           			act = 0;
-          		else if (h->value &&
-          			 mv != h->value && mv != h->value + 8)
+          		else if (h->value && mv != h->value && mv != h->value + 8)
           			act = 0;
           
           		if (act) {
-          			bits = (u32)st->vregs[0]; memcpy(&o[0], &bits, 4);
-          			bits = (u32)st->vregs[1]; memcpy(&o[1], &bits, 4);
-          			bits = (u32)st->vregs[2]; memcpy(&o[2], &bits, 4);
-          			bits = (u32)h->vals[0];  memcpy(&t[0], &bits, 4);
-          			bits = (u32)h->vals[1];  memcpy(&t[1], &bits, 4);
-          			bits = (u32)h->vals[2];  memcpy(&t[2], &bits, 4);
+          			struct user_fpsimd_state *st =
+          				&current->thread.uw.fpsimd_state;
           
-          			d[0] = t[0] - o[0];
-          			d[1] = t[1] - o[1];
-          			d[2] = t[2] - o[2];
-          			l2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+          			/* s3, s4, s5: the direction the game will cast */
+          			for (i = 0; i < 3; i++)
+          				st->vregs[3 + i] =
+          					(st->vregs[3 + i] &
+          					 ~(__uint128_t)0xffffffffULL) |
+          					(__uint128_t)(u32)h->vals[i];
           
-          			if (l2 > 1.0e-6f) {
-          				inv = kdbg_rsqrt(l2);
-          				bits = (u32)(d[0]*inv) ;
-          				st->vregs[3] = (st->vregs[3] &
-          						~(__uint128_t)0xffffffffULL) | bits;
-          				bits = (u32)(d[1]*inv);
-          				st->vregs[4] = (st->vregs[4] &
-          						~(__uint128_t)0xffffffffULL) | bits;
-          				bits = (u32)(d[2]*inv);
-          				st->vregs[5] = (st->vregs[5] &
-          						~(__uint128_t)0xffffffffULL) | bits;
-          				set_thread_flag(TIF_FOREIGN_FPSTATE);
-          			}
+          			set_thread_flag(TIF_FOREIGN_FPSTATE);
           		}
           
           		/*
@@ -2509,11 +2501,6 @@ jobs:
           			regs->pc += 4;
           			h->spent = 3;
           		}
-          #else
-          		/* 32-bit: no float support in this ABI, and the arm refuses
-          		 * the action at HBP_SET, so this is unreachable. */
-          		regs->pc += 4;
-          #endif
           		break;
           	}
           
@@ -2563,16 +2550,22 @@ jobs:
           		u32 a = (u32)h->vals[2], b = (u32)(h->vals[2] >> 32);
           		u32 c = (u32)h->vals[3], d = (u32)(h->vals[3] >> 32);
           		u32 e = (u32)h->vals[4], f = (u32)(h->vals[4] >> 32);
-          		float pos[3], dir[3];
+          		/*
+          		 * The point and the ray travel as raw bits: they are only ever
+          		 * copied into the game's hit info, never used as numbers, and
+          		 * this file cannot name a float on every ABI the kernel is
+          		 * built for.
+          		 */
+          		u32 pos[3], dir[3];
           		u8  zero = 0;
           		u16 zero16 = 0;
           
-          		memcpy(&pos[0], &a, 4);
-          		memcpy(&pos[1], &b, 4);
-          		memcpy(&pos[2], &c, 4);
-          		memcpy(&dir[0], &d, 4);
-          		memcpy(&dir[1], &e, 4);
-          		memcpy(&dir[2], &f, 4);
+          		pos[0] = a;
+          		pos[1] = b;
+          		pos[2] = c;
+          		dir[0] = d;
+          		dir[1] = e;
+          		dir[2] = f;
           
           		/*
           		 * Every hit is captured, whether the client has a target or
@@ -2697,30 +2690,6 @@ jobs:
           	}
           }
           
-          /* x^-0.5 for the aim: one Newton step on the bit-trick seed is enough for a
-           * direction vector, and it costs no library call.
-           *
-           * arm64 only: the 32-bit ARM kernel is built with an ABI that has no float
-           * support at all ('aapcs', general registers only), and the compiler refuses
-           * a float type there.  Nothing is lost - the aim action needs the step hook,
-           * which is arm64 in this tree, so a 32-bit build could never arm it.
-           */
-          #ifdef CONFIG_ARM64
-          static float kdbg_rsqrt(float x)
-          {
-          	u32 i;
-          	float y;
-          
-          	if (x <= 0.0f)
-          		return 0.0f;
-          	memcpy(&i, &x, 4);
-          	i = 0x5f3759df - (i >> 1);
-          	memcpy(&y, &i, 4);
-          	y = y * (1.5f - 0.5f * x * y * y);
-          	y = y * (1.5f - 0.5f * x * y * y);
-          	return y;
-          }
-          #endif /* CONFIG_ARM64 */
           
           /* live targets for KDBG_ACT_HITINFO, without re-arming */
           static long kdbg_hbp_vals(int slot, const struct kdbg_hbp_set __user *u)
