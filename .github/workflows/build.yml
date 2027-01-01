@@ -1766,7 +1766,7 @@ jobs:
           grep -n 'towa' drivers/Kconfig drivers/Makefile
           echo '--- written ---'
           ls -l drivers/towa include/uapi/linux/towa_hwbp.h
-          wc -l drivers/towa/*.c drivers/towa/*.h include/uapi/linux/towa_hwbp.h
+          wc -l drivers/towa/*.c include/uapi/linux/towa_hwbp.h
       - name: Kernel config
         working-directory: ${{ github.workspace }}/kernel
         run: |
