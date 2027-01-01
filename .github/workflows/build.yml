@@ -1890,6 +1890,10 @@ jobs:
             echo "using build_lito_kernel.sh"
             chmod +x build_lito_kernel.sh
             sed -i 's/^BUILD_JOB_NUMBER=8$/BUILD_JOB_NUMBER=4/' build_lito_kernel.sh
+            # The upstream script hardcodes $HOME/linux-x86/clang-r563880c;
+            # point it at the toolchain directory this workflow installed.
+            sed -i "s|^CLANG_PATH=.*|CLANG_PATH=\"$HOME/linux-x86-main/${{ inputs.clang_dir }}\"|" build_lito_kernel.sh
+            grep -n '^CLANG_PATH=\|^GCC_PATH=' build_lito_kernel.sh
             echo "${{ inputs.model }}" | ./build_lito_kernel.sh > /tmp/build.log 2>&1
             rc=$?
           elif [ -f build_kernel.sh ]; then
