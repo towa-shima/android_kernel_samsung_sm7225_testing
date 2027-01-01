@@ -1773,6 +1773,25 @@ jobs:
           set -e
           MODEL="${{ inputs.model }}"
           mkdir -p arch/arm64/configs/vendor
+
+          # The upstream boost tree removed the arm64 HAVE_HW_BREAKPOINT select
+          # (commit 66520ab9c2b0). towa.ko needs the perf hw-breakpoint core, so
+          # restore the select before configuring the kernel.
+          python3 - arch/arm64/Kconfig <<'PYKCONFIG'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if 'select HAVE_HW_BREAKPOINT' in s:
+              print('arch/arm64/Kconfig already selects HAVE_HW_BREAKPOINT')
+          else:
+              anchor = '\tselect HAVE_GENERIC_DMA_COHERENT\n'
+              if anchor not in s:
+                  sys.exit('could not find HAVE_GENERIC_DMA_COHERENT anchor in arch/arm64/Kconfig')
+              s = s.replace(anchor, anchor + '\tselect HAVE_HW_BREAKPOINT if PERF_EVENTS\n', 1)
+              open(p, 'w').write(s)
+              print('arch/arm64/Kconfig: restored select HAVE_HW_BREAKPOINT if PERF_EVENTS')
+          PYKCONFIG
+
           cat > arch/arm64/configs/vendor/towa_hwbp.config <<'TOWA_CONFIG'
           CONFIG_MODULES=y
           CONFIG_MODULE_UNLOAD=y
