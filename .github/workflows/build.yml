@@ -51,9 +51,12 @@ jobs:
       - name: Clone kernel source
         run: |
           set -e
+          # Build from this fork's branch rather than the moving upstream:
+          # upstream commit c61d9d814770 (2026-12-24) broke blk-core.c, while
+          # this fork tracks the known-good 325 tree.
           git clone --depth=1 --branch "${{ inputs.branch }}" \
             --recurse-submodules --shallow-submodules \
-            https://github.com/Aflaungos/android_kernel_samsung_sm7225_testing.git \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
             "$GITHUB_WORKSPACE/kernel"
           cd "$GITHUB_WORKSPACE/kernel"
           echo "--- commit we are building ---"
