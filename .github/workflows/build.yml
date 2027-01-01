@@ -1073,7 +1073,7 @@ jobs:
           	}
 
           	last_name[0] = '\0';
-          	down_read(&mm->mmap_sem);
+          	mmap_read_lock(mm);
           	for (vma = mm->mmap; vma; vma = vma->vm_next) {
           		struct towa_hwbp_map m;
           		char name[TOWA_HWBP_MAP_NAME_LEN];
@@ -1127,7 +1127,7 @@ jobs:
           		m.name_off = noff;
           		ke[filled++] = m;
           	}
-          	up_read(&mm->mmap_sem);
+          	mmap_read_unlock(mm);
           	mmput(mm);
 
           	if (filled && copy_to_user((void __user *)(uintptr_t)req.entries,
@@ -1176,7 +1176,7 @@ jobs:
           	if (!mm)
           		return -EINVAL;
 
-          	down_read(&mm->mmap_sem);
+          	mmap_read_lock(mm);
           	for (vma = mm->mmap; vma; vma = vma->vm_next) {
           		const struct qstr *q;
 
@@ -1192,7 +1192,7 @@ jobs:
           		}
           		rcu_read_unlock();
           	}
-          	up_read(&mm->mmap_sem);
+          	mmap_read_unlock(mm);
           	mmput(mm);
 
           	req.base = lo;
