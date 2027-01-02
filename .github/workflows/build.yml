@@ -1060,16 +1060,16 @@ jobs:
           		return -EINVAL;
 
           	if (req.count) {
-          		ke = kcalloc(req.count, sizeof(*ke), GFP_KERNEL);
+          		ke = kvcalloc(req.count, sizeof(*ke), GFP_KERNEL);
           		if (!ke) {
           			mmput(mm);
           			return -ENOMEM;
           		}
           	}
           	if (req.names_cap) {
-          		kn = kmalloc((size_t)req.names_cap, GFP_KERNEL);
+          		kn = kvmalloc((size_t)req.names_cap, GFP_KERNEL);
           		if (!kn) {
-          			kfree(ke);
+          			kvfree(ke);
           			mmput(mm);
           			return -ENOMEM;
           		}
@@ -1147,8 +1147,8 @@ jobs:
           	if (copy_to_user((void __user *)arg, &req, sizeof(req)) && !ret)
           		ret = -EFAULT;
 
-          	kfree(ke);
-          	kfree(kn);
+          	kvfree(ke);
+          	kvfree(kn);
           	return ret;
           }
 
