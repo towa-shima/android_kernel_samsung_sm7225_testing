@@ -1697,8 +1697,17 @@ jobs:
           	.llseek		= no_llseek,
           };
 
+          /*
+           * This vendor misc core uses DYNAMIC_MINORS=96, but some built-in devices use
+           * fixed minors inside 0..95 without reserving their bitmap bit.  A dynamic
+           * request can therefore pick an occupied minor (10:50 on this device) and
+           * misc_register() fails with -EEXIST.  Use a fixed unassigned minor outside
+           * the dynamic range instead.
+           */
+          #define TOWA_MISC_MINOR 240
+
           static struct miscdevice towa_misc = {
-          	.minor	= MISC_DYNAMIC_MINOR,
+          	.minor	= TOWA_MISC_MINOR,
           	.name	= "towa_hwbp",
           	.fops	= &towa_fops,
           	.mode	= 0600,
