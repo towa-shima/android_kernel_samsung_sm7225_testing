@@ -982,8 +982,14 @@ jobs:
           			}
           			off += got;
           		} else {
+          			/*
+          			 * Do not pass FOLL_FORCE for reads: a PROT_NONE/guard
+          			 * page must fail with EFAULT just like it does for the
+          			 * target itself, instead of returning plausible bytes
+          			 * that could send a debugger off into a bad pointer.
+          			 */
           			got = access_process_vm(task, remote + off, kbuf,
-          						(int)n, FOLL_FORCE);
+          						(int)n, 0);
           			if (got <= 0) {
           				ret = got < 0 ? got : -EFAULT;
           				break;
